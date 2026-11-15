@@ -479,8 +479,171 @@ private:
     mesher.apply();
   }
 
+  /// The exact Euclidean level set of a 3D cylinder or truncated cone, as
+  /// makeSphere's: every node within half the level set width of its surface
+  /// takes its signed distance, its closest point on the surface and the
+  /// outward normal there, from the closest point of its meridian section, the
+  /// quadrilateral (0, 0), (r0, 0), (r1, h), (0, h) in the coordinates distance
+  /// from the axis and height along it. The polygon of the mesh, one side per
+  /// grid spacing of circumference, would put two of its edges into one cell,
+  /// which the dual contouring mesh of the planes cannot hold.
+  void makeCylinderEuclidean(SmartPointer<Cylinder<T, D>> cylinder) {
+    if constexpr (D == 3) {
+      auto &grid = levelSet->getGrid();
+      const T gridDelta = grid.getGridDelta();
+      const int initialWidth = std::max(levelSet->getLevelSetWidth(), 2);
+      const int margin = (initialWidth + 1) / 2 + 1;
+      const T valueLimit = T(0.5) * initialWidth * gridDelta;
+
+      Vec3D<T> axis{}, origin{};
+      T unit = 0;
+      for (int i = 0; i < 3; ++i)
+        unit += cylinder->axisDirection[i] * cylinder->axisDirection[i];
+      unit = std::sqrt(unit);
+      for (int i = 0; i < 3; ++i) {
+        axis[i] = cylinder->axisDirection[i] / unit;
+        origin[i] = cylinder->origin[i];
+      }
+      // a topRadius of 0 is a cylinder (as in the mesh); a negative height
+      // grows from the origin against the axis
+      T r0 = cylinder->radius,
+        r1 = cylinder->topRadius != T(0) ? cylinder->topRadius
+                                         : cylinder->radius,
+        h = cylinder->height;
+      if (h < 0) {
+        for (int i = 0; i < 3; ++i)
+          origin[i] += h * axis[i];
+        h = -h;
+        std::swap(r0, r1);
+      }
+      // a direction normal to the axis, for nodes on the axis
+      Vec3D<T> across = std::abs(axis[0]) < T(0.9) ? Vec3D<T>{T(1), T(0), T(0)}
+                                                   : Vec3D<T>{T(0), T(1), T(0)};
+      across = across - axis * DotProduct(across, axis);
+      across = across * (T(1) / Norm(across));
+      // the outward normal of the side in the meridian plane (away from the
+      // axis, tilted by the taper)
+      const T sideLength = std::sqrt(h * h + (r1 - r0) * (r1 - r0));
+      const T sideR = h / sideLength, sideZ = -(r1 - r0) / sideLength;
+
+      viennahrle::Index<D> minIndex, maxIndex;
+      const T reach = std::max(r0, r1);
+      for (int i = 0; i < 3; ++i) {
+        const T lo = std::min(origin[i], origin[i] + h * axis[i]) - reach;
+        const T hi = std::max(origin[i], origin[i] + h * axis[i]) + reach;
+        minIndex[i] =
+            static_cast<viennahrle::IndexType>(std::floor(lo / gridDelta)) -
+            margin;
+        maxIndex[i] =
+            static_cast<viennahrle::IndexType>(std::ceil(hi / gridDelta)) +
+            margin;
+      }
+
+      pointDataType pointData;
+      typename PointData<T>::VectorDataType closestPoints, normals;
+      viennahrle::Index<D> index = minIndex;
+      while (true) {
+        Vec3D<T> x{};
+        for (int i = 0; i < 3; ++i)
+          x[i] = T(index[i]) * gridDelta;
+        const Vec3D<T> d = x - origin;
+        const T z = DotProduct(d, axis);
+        Vec3D<T> radial = d - axis * z;
+        const T r = Norm(radial);
+        const Vec3D<T> e =
+            r > T(1e-12) * gridDelta ? radial * (T(1) / r) : across;
+        // the closest point (cr, cz) of (r, z) on the bottom, the side and the
+        // top of the section, with the outward normal of its face; at a rim,
+        // where two faces share it, that of the face pointing most to the side
+        // of the node, as FromSurfaceMesh chooses the element
+        const bool inside = z >= 0 && z <= h && r <= r0 + (r1 - r0) * (z / h);
+        const T towards = inside ? T(-1) : T(1);
+        T best = std::numeric_limits<T>::max(), score = 0, cr = 0, cz = 0,
+          nr = 0, nz = 0;
+        auto edge = [&](T ar, T az, T br, T bz, T normalR, T normalZ) {
+          const T er = br - ar, ez = bz - az;
+          const T t = ((r - ar) * er + (z - az) * ez) / (er * er + ez * ez);
+          // the end points themselves, which the faces at a rim share
+          const T pr = t <= T(0) ? ar : (t >= T(1) ? br : ar + t * er);
+          const T pz = t <= T(0) ? az : (t >= T(1) ? bz : az + t * ez);
+          const T dist = std::sqrt((r - pr) * (r - pr) + (z - pz) * (z - pz));
+          const T along = towards * (normalR * (r - pr) + normalZ * (z - pz));
+          if (dist < best ||
+              (dist == best && cr == pr && cz == pz && along > score)) {
+            best = dist;
+            score = along;
+            cr = pr;
+            cz = pz;
+            nr = normalR;
+            nz = normalZ;
+          }
+        };
+        edge(T(0), T(0), r0, T(0), T(0), T(-1));
+        edge(r0, T(0), r1, h, sideR, sideZ);
+        edge(r1, h, T(0), h, T(0), T(1));
+        const T distance = inside ? -best : best;
+        if (std::abs(distance) <= valueLimit) {
+          Vec3D<T> closest = origin + axis * cz + e * cr;
+          Vec3D<T> normal = e * nr + axis * nz;
+          viennahrle::Index<D> stored = index;
+          bool outside = false;
+          for (int i = 0; i < D; ++i)
+            if (!ignoreBoundaryConditions[i] && grid.isBoundaryPeriodic(i))
+              stored[i] = grid.globalIndex2LocalIndex(i, stored[i]);
+          if (!ignoreBoundaryConditions[0] || !ignoreBoundaryConditions[1] ||
+              !ignoreBoundaryConditions[2])
+            outside = grid.isOutsideOfDomain(stored);
+          if (!outside) {
+            pointData.push_back(std::make_pair(stored, distance / gridDelta));
+            closestPoints.push_back(closest);
+            normals.push_back(normal);
+          }
+        }
+        int dim = 0;
+        for (; dim < D; ++dim) {
+          if (index[dim] < maxIndex[dim])
+            break;
+          index[dim] = minIndex[dim];
+        }
+        if (dim == D)
+          break;
+        ++index[dim];
+      }
+
+      // sort the points and keep the stored data aligned with them
+      std::vector<std::size_t> order(pointData.size());
+      std::iota(order.begin(), order.end(), std::size_t(0));
+      std::stable_sort(order.begin(), order.end(),
+                       [&](std::size_t a, std::size_t b) {
+                         return pointData[a].first < pointData[b].first;
+                       });
+      pointDataType sortedPoints;
+      typename PointData<T>::VectorDataType sortedClosest, sortedNormals;
+      for (std::size_t k = 0; k < order.size(); ++k) {
+        if (k > 0 && pointData[order[k]].first == pointData[order[k - 1]].first)
+          continue;
+        sortedPoints.push_back(pointData[order[k]]);
+        sortedClosest.push_back(closestPoints[order[k]]);
+        sortedNormals.push_back(normals[order[k]]);
+      }
+      levelSet->insertPoints(sortedPoints);
+      levelSet->getDomain().segment();
+      levelSet->finalize(initialWidth);
+      auto &data = levelSet->getPointData();
+      data.clear();
+      data.insertNextVectorData(std::move(sortedClosest),
+                                FromSurfaceMesh<T, D>::closestPointsLabel);
+      data.insertNextVectorData(std::move(sortedNormals),
+                                FromSurfaceMesh<T, D>::surfaceNormalsLabel);
+    }
+  }
+
   void makeCylinder(SmartPointer<Cylinder<T, D>> cylinder) {
     if constexpr (D == 3) {
+      if (levelSet->getNormalization() == NormalizationEnum::EUCLIDEAN) {
+        makeCylinderEuclidean(cylinder);
+        return;
+      }
       // generate the points on the edges of the cylinders and mesh
       // them manually
       // cylinder axis will be (0,0,1)
