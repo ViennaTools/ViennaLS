@@ -513,8 +513,14 @@ template <class T, int D> class FromSurfaceMesh {
     for (std::size_t c = 0; c < candidates.size(); ++c) {
       if (!std::isfinite(S(c)) || std::abs(S(c)) > halfWidth)
         continue;
+      // a node on the mesh, within the rounding of the distance, has the
+      // value 0, as on a Manhattan level set: the rounding depends on the
+      // element the search returns, so equal nodes, as those of a surface
+      // constant along an axis, would get +-1e-16 or 0 at random, and Prune
+      // and the sign tests would treat them differently
       Entry entry{grid.globalIndices2LocalIndices(candidates[c]),
-                  (S(c) == T(0)) ? T(0) : S(c), Vec3D<T>{}, Vec3D<T>{}};
+                  (std::abs(S(c)) < std::max(T(1e-12), roundOff)) ? T(0) : S(c),
+                  Vec3D<T>{}, Vec3D<T>{}};
       // a node wrapped across a periodic boundary keeps its closest point in
       // its own frame
       for (int i = 0; i < D; ++i)

@@ -1,10 +1,12 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
 
+#include <lsBooleanOperation.hpp>
 #include <lsCheck.hpp>
 #include <lsDomain.hpp>
 #include <lsFromSurfaceMesh.hpp>
@@ -21,8 +23,11 @@
   Writer/Reader file round trip) and the Euclidean construction against
   exact signed distances: a rotated box from a surface mesh with both sign
   methods, spheres and tilted planes from MakeGeometry, a two-material
-  volume mesh, and a box with its faces through grid nodes at the default
-  width, whose band also holds the nodes one grid spacing away.
+  volume mesh, a box with its faces through grid nodes at the default
+  width, whose band also holds the nodes one grid spacing away, and a
+  level set constant along an axis (a plane, a box reaching past the domain
+  and their union, faces through grid nodes) whose nodes on a face hold
+  exactly 0 and whose rows along that axis hold the same values.
   \example EuclideanGeometry.cpp
 */
 
@@ -521,6 +526,65 @@ template <int D> int checkAlignedBox() {
   return EXIT_SUCCESS;
 }
 
+// A level set constant along y: a substrate plane, a fin box reaching past
+// the domain along y and their union, on a grid of 0.4 with the faces through
+// grid nodes. The distance search rounds to +-1e-16 or 0 depending on the
+// element it returns, so before a node on the mesh got the value 0 equal
+// nodes of different rows differed in sign or zero, and Prune and the sign
+// tests treated them differently (the band of Euclidean upwind on the 3D fin
+// of the selective epitaxy). Every node on a face holds exactly 0 and every
+// row the same values.
+int checkRowConstantFin() {
+  constexpr int D = 3;
+  const double gridDelta = 0.4;
+  auto rowsAndZeros = [](const std::string &name,
+                         ls::SmartPointer<LevelSetType<D>> levelSet) {
+    std::size_t tiny = 0, zeros = 0, differing = 0;
+    std::map<std::pair<long, long>, std::map<long, double>> columns;
+    for (viennahrle::ConstSparseIterator<typename LevelSetType<D>::DomainType>
+             it(levelSet->getDomain());
+         !it.isFinished(); it.next()) {
+      if (!it.isDefined())
+        continue;
+      const double value = it.getValue();
+      if (value == 0.)
+        ++zeros;
+      else if (std::abs(value) < 1e-12)
+        ++tiny;
+      const auto index = it.getStartIndices();
+      columns[{index[0], index[2]}][index[1]] = value;
+    }
+    for (const auto &column : columns)
+      for (const auto &row : column.second)
+        if (row.second != column.second.begin()->second) {
+          ++differing;
+          break;
+        }
+    std::cout << "3D " << name << " constant along y: " << zeros
+              << " nodes on a face at 0, " << tiny << " values below 1e-12, "
+              << differing << " columns not the same in every row" << std::endl;
+    return zeros > 0 && tiny == 0 && differing == 0;
+  };
+  auto substrate = euclideanDomain<D>(gridDelta, 8, true);
+  ls::VectorType<double, D> origin{0., 0., 0.}, normal{0., 0., 1.};
+  ls::MakeGeometry<double, D>(
+      substrate, ls::SmartPointer<ls::Plane<double, D>>::New(origin, normal))
+      .apply();
+  auto fin = euclideanDomain<D>(gridDelta, 8, true);
+  ls::VectorType<double, D> minCorner{-3.6, -9., -2.}, maxCorner{3.6, 9., 4.};
+  ls::MakeGeometry<double, D>(
+      fin, ls::SmartPointer<ls::Box<double, D>>::New(minCorner, maxCorner))
+      .apply();
+  if (!rowsAndZeros("plane", substrate) || !rowsAndZeros("box", fin))
+    return fail(D, "level set constant along y");
+  ls::BooleanOperation<double, D>(substrate, fin,
+                                  ls::BooleanOperationEnum::UNION)
+      .apply();
+  if (!rowsAndZeros("union of plane and box", substrate))
+    return fail(D, "level set constant along y");
+  return EXIT_SUCCESS;
+}
+
 int main() {
   omp_set_num_threads(4);
 
@@ -543,6 +607,8 @@ int main() {
     return EXIT_FAILURE;
   if (checkAlignedBox<2>() != EXIT_SUCCESS ||
       checkAlignedBox<3>() != EXIT_SUCCESS)
+    return EXIT_FAILURE;
+  if (checkRowConstantFin() != EXIT_SUCCESS)
     return EXIT_FAILURE;
 
   return EXIT_SUCCESS;
