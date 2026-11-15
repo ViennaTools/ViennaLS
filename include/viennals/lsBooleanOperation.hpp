@@ -8,13 +8,23 @@
 #include <lsFromSurfaceMesh.hpp>
 #include <lsPrune.hpp>
 #include <lsReinitialize.hpp>
+#include <lsToDualContouringMesh.hpp>
 
 #include <vcLogger.hpp>
 #include <vcSmartPointer.hpp>
 #include <vcVectorType.hpp>
 
+#include <igl/point_mesh_squared_distance.h>
+#include <igl/signed_distance.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <functional>
+#include <limits>
+#include <map>
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace viennals {
@@ -87,6 +97,12 @@ private:
   // beyond the first's for the first's surface to stay, grid spacings
   static constexpr T cutTolerance = 1e-4;
 
+  // the rounding of T (as in ToDualContouringMesh), which sets the
+  // tolerances of the exact surface where it is coarser than theirs for
+  // double, as for float
+  static constexpr T roundOff = T(1024) * std::numeric_limits<T>::epsilon();
+  static T tolerance(T fixed) { return std::max(fixed, roundOff); }
+
   struct IndexHash {
     std::size_t operator()(const viennahrle::Index<D> &index) const {
       std::size_t h = 0;
@@ -95,6 +111,687 @@ private:
       return h;
     }
   };
+
+  // ---- the exact surface of a Euclidean result -------------------------
+  // The dual contouring mesh of an operand with Hermite data is exact where
+  // its edges and corners lie a cell apart. The result's surface is the part
+  // of each operand's mesh on the result's side of the other operand, split
+  // exactly where the two meshes cross (triangles in 3D, segments in 2D), so
+  // that the edges and corners the operation creates are exact as well, and
+  // faces an operand hides drop out. Every node of the result then takes its
+  // distance, closest point and normal from this surface, with the side from
+  // the combined values.
+  struct Surface {
+    std::vector<Vec3D<T>> nodes;
+    std::vector<std::array<unsigned, D>> elements;
+    // outward unit normal of each element (that of the element it was cut
+    // from)
+    std::vector<Vec3D<T>> normals;
+    // the operand each element comes from (0: A, 1: B), on the result's
+    // surface
+    std::vector<int> operands;
+  };
+
+  // the Hermite data a node of the result keeps from an operand
+  struct Kept {
+    Vec3D<T> point, normal;
+    T value;
+  };
+  using KeptMap = std::unordered_map<viennahrle::Index<D>, Kept, IndexHash>;
+
+  static Surface contourOf(const SmartPointer<Domain<T, D>> &levelSet,
+                           bool turned) {
+    auto mesh = SmartPointer<Mesh<T>>::New();
+    ToDualContouringMesh<T, D>(levelSet, mesh).apply();
+    Surface surface;
+    surface.nodes = mesh->getNodes();
+    surface.elements = mesh->template getElements<D>();
+    // the complement: the same surface with the other side outward
+    if (turned)
+      for (auto &element : surface.elements)
+        std::swap(element[0], element[1]);
+    surface.normals.reserve(surface.elements.size());
+    for (const auto &element : surface.elements)
+      surface.normals.push_back(normalOf(surface, element));
+    return surface;
+  }
+
+  // outward unit normal of an element of ViennaLS's orientation (3D: right
+  // handed, 2D: the outside on the left of the segment)
+  static Vec3D<T> normalOf(const Surface &surface,
+                           const std::array<unsigned, D> &element) {
+    Vec3D<T> normal{};
+    if constexpr (D == 3) {
+      normal =
+          CrossProduct(surface.nodes[element[1]] - surface.nodes[element[0]],
+                       surface.nodes[element[2]] - surface.nodes[element[0]]);
+    } else {
+      const Vec3D<T> d = surface.nodes[element[1]] - surface.nodes[element[0]];
+      normal = Vec3D<T>{-d[1], d[0], T(0)};
+    }
+    const T length = Norm(normal);
+    if (length > T(0))
+      normal = normal * (T(1) / length);
+    return normal;
+  }
+
+  // signed distances of points to a surface (libigl, pseudo-normals) and the
+  // normal of its closest feature
+  static void signedDistances(const Surface &surface,
+                              const std::vector<Vec3D<T>> &points,
+                              std::vector<T> &distances,
+                              std::vector<Vec3D<T>> &normals) {
+    distances.assign(points.size(), std::numeric_limits<T>::max());
+    normals.assign(points.size(), Vec3D<T>{});
+    if (points.empty() || surface.elements.empty())
+      return;
+    Eigen::MatrixXd V(surface.nodes.size(), D), P(points.size(), D);
+    Eigen::MatrixXi F(surface.elements.size(), D);
+    for (std::size_t n = 0; n < surface.nodes.size(); ++n)
+      for (int i = 0; i < D; ++i)
+        V(n, i) = surface.nodes[n][i];
+    // libigl turns 2D segments clockwise for their normal
+    for (std::size_t e = 0; e < surface.elements.size(); ++e)
+      for (int q = 0; q < D; ++q)
+        F(e, q) = surface.elements[e][(D == 2) ? 1 - q : q];
+    for (std::size_t p = 0; p < points.size(); ++p)
+      for (int i = 0; i < D; ++i)
+        P(p, i) = points[p][i];
+    Eigen::VectorXd S;
+    Eigen::VectorXi I;
+    Eigen::MatrixXd C, N;
+    igl::signed_distance(P, V, F, igl::SIGNED_DISTANCE_TYPE_PSEUDONORMAL, S, I,
+                         C, N);
+    for (std::size_t p = 0; p < points.size(); ++p) {
+      distances[p] = T(S(p));
+      for (int i = 0; i < D; ++i)
+        normals[p][i] = T(N(p, i));
+      const T length = Norm(normals[p]);
+      if (length > T(0))
+        normals[p] = normals[p] * (T(1) / length);
+    }
+  }
+
+  // the segment where two triangles cross (not coplanar), false if none
+  static bool crossing(const std::array<Vec3D<T>, 3> &a,
+                       const std::array<Vec3D<T>, 3> &b, T eps, Vec3D<T> &p,
+                       Vec3D<T> &q) {
+    auto unitNormal = [](const std::array<Vec3D<T>, 3> &t) {
+      Vec3D<T> n = CrossProduct(t[1] - t[0], t[2] - t[0]);
+      const T length = Norm(n);
+      return length > T(0) ? n * (T(1) / length) : n;
+    };
+    const Vec3D<T> na = unitNormal(a), nb = unitNormal(b);
+    T sb[3], sa[3];
+    for (int i = 0; i < 3; ++i) {
+      sb[i] = DotProduct(b[i] - a[0], na);
+      sa[i] = DotProduct(a[i] - b[0], nb);
+    }
+    auto oneSide = [eps](const T s[3]) {
+      return (s[0] > eps && s[1] > eps && s[2] > eps) ||
+             (s[0] < -eps && s[1] < -eps && s[2] < -eps);
+    };
+    auto onPlane = [eps](const T s[3]) {
+      return std::abs(s[0]) <= eps && std::abs(s[1]) <= eps &&
+             std::abs(s[2]) <= eps;
+    };
+    if (oneSide(sb) || oneSide(sa) || onPlane(sb) || onPlane(sa))
+      return false;
+    Vec3D<T> line = CrossProduct(na, nb);
+    const T length = Norm(line);
+    if (length <= tolerance(T(1e-12)))
+      return false;
+    line = line * (T(1) / length);
+    // the stretch of a triangle on the other's plane, as parameters along
+    // the line
+    auto stretch = [&](const std::array<Vec3D<T>, 3> &t, const T s[3], T &lo,
+                       T &hi, Vec3D<T> &origin) {
+      std::vector<Vec3D<T>> points;
+      for (int i = 0; i < 3; ++i) {
+        const int j = (i + 1) % 3;
+        if (std::abs(s[i]) <= eps)
+          points.push_back(t[i]);
+        if ((s[i] > eps && s[j] < -eps) || (s[i] < -eps && s[j] > eps))
+          points.push_back(t[i] + (t[j] - t[i]) * (s[i] / (s[i] - s[j])));
+      }
+      if (points.size() < 2)
+        return false;
+      origin = points[0];
+      lo = hi = T(0);
+      for (const auto &point : points) {
+        const T u = DotProduct(point - origin, line);
+        lo = std::min(lo, u);
+        hi = std::max(hi, u);
+      }
+      return true;
+    };
+    T loA, hiA, loB, hiB;
+    Vec3D<T> originA, originB;
+    if (!stretch(a, sa, loA, hiA, originA) ||
+        !stretch(b, sb, loB, hiB, originB))
+      return false;
+    // both stretches on the common line, from the first one's origin
+    const T shift = DotProduct(originB - originA, line);
+    const T lo = std::max(loA, loB + shift), hi = std::min(hiA, hiB + shift);
+    if (hi - lo <= eps)
+      return false;
+    p = originA + line * lo;
+    q = originA + line * hi;
+    return true;
+  }
+
+  // a convex polygon of a plane with the unit normal n split by the line
+  // through p along u in that plane, both halves
+  static void split(const std::vector<Vec3D<T>> &polygon, const Vec3D<T> &n,
+                    const Vec3D<T> &p, const Vec3D<T> &u, T eps,
+                    std::vector<std::vector<Vec3D<T>>> &pieces) {
+    Vec3D<T> m = CrossProduct(n, u);
+    const T length = Norm(m);
+    if (length <= T(0)) {
+      pieces.push_back(polygon);
+      return;
+    }
+    m = m * (T(1) / length);
+    std::vector<Vec3D<T>> halves[2];
+    const std::size_t count = polygon.size();
+    bool crossed = false;
+    for (std::size_t i = 0; i < count; ++i) {
+      const Vec3D<T> &a = polygon[i], &b = polygon[(i + 1) % count];
+      const T da = DotProduct(a - p, m), db = DotProduct(b - p, m);
+      if (da >= -eps)
+        halves[0].push_back(a);
+      if (da <= eps)
+        halves[1].push_back(a);
+      if ((da > eps && db < -eps) || (da < -eps && db > eps)) {
+        const Vec3D<T> c = a + (b - a) * (da / (da - db));
+        halves[0].push_back(c);
+        halves[1].push_back(c);
+        crossed = true;
+      }
+    }
+    if (!crossed) {
+      pieces.push_back(polygon);
+      return;
+    }
+    for (auto &half : halves)
+      if (half.size() >= 3)
+        pieces.push_back(std::move(half));
+  }
+
+  static T area(const std::vector<Vec3D<T>> &polygon) {
+    Vec3D<T> sum{};
+    for (std::size_t i = 1; i + 1 < polygon.size(); ++i)
+      sum = sum +
+            CrossProduct(polygon[i] - polygon[0], polygon[i + 1] - polygon[0]);
+    return T(0.5) * Norm(sum);
+  }
+
+  // the pieces of surface s cut by the surface o where they cross, each with
+  // the element it comes from
+  static void cutPieces(const Surface &s, const Surface &o, T gridDelta,
+                        std::vector<std::vector<Vec3D<T>>> &pieces,
+                        std::vector<std::size_t> &origin) {
+    const T eps = tolerance(T(1e-10)) * gridDelta;
+    // the elements of o by the cells their boxes touch
+    std::unordered_map<viennahrle::Index<D>, std::vector<std::size_t>,
+                       IndexHash>
+        cells;
+    auto box = [&](const Surface &surface, std::size_t e,
+                   viennahrle::Index<D> &lo, viennahrle::Index<D> &hi) {
+      for (int i = 0; i < D; ++i) {
+        T a = surface.nodes[surface.elements[e][0]][i], b = a;
+        for (int q = 1; q < D; ++q) {
+          a = std::min(a, surface.nodes[surface.elements[e][q]][i]);
+          b = std::max(b, surface.nodes[surface.elements[e][q]][i]);
+        }
+        lo[i] =
+            static_cast<viennahrle::IndexType>(std::floor(a / gridDelta)) - 1;
+        hi[i] =
+            static_cast<viennahrle::IndexType>(std::floor(b / gridDelta)) + 1;
+      }
+    };
+    for (std::size_t e = 0; e < o.elements.size(); ++e) {
+      viennahrle::Index<D> lo, hi, c;
+      box(o, e, lo, hi);
+      c = lo;
+      while (true) {
+        cells[c].push_back(e);
+        int i = 0;
+        for (; i < D; ++i) {
+          if (++c[i] <= hi[i])
+            break;
+          c[i] = lo[i];
+        }
+        if (i == D)
+          break;
+      }
+    }
+    for (std::size_t e = 0; e < s.elements.size(); ++e) {
+      viennahrle::Index<D> lo, hi, c;
+      box(s, e, lo, hi);
+      std::vector<std::size_t> near;
+      c = lo;
+      while (true) {
+        const auto found = cells.find(c);
+        if (found != cells.end())
+          near.insert(near.end(), found->second.begin(), found->second.end());
+        int i = 0;
+        for (; i < D; ++i) {
+          if (++c[i] <= hi[i])
+            break;
+          c[i] = lo[i];
+        }
+        if (i == D)
+          break;
+      }
+      std::sort(near.begin(), near.end());
+      near.erase(std::unique(near.begin(), near.end()), near.end());
+      if constexpr (D == 3) {
+        const std::array<Vec3D<T>, 3> a = {s.nodes[s.elements[e][0]],
+                                           s.nodes[s.elements[e][1]],
+                                           s.nodes[s.elements[e][2]]};
+        std::vector<std::vector<Vec3D<T>>> current = {{a[0], a[1], a[2]}};
+        for (const auto f : near) {
+          const std::array<Vec3D<T>, 3> b = {o.nodes[o.elements[f][0]],
+                                             o.nodes[o.elements[f][1]],
+                                             o.nodes[o.elements[f][2]]};
+          Vec3D<T> p, q;
+          if (!crossing(a, b, eps, p, q))
+            continue;
+          std::vector<std::vector<Vec3D<T>>> next;
+          for (const auto &polygon : current)
+            split(polygon, s.normals[e], p, q - p, eps, next);
+          current = std::move(next);
+        }
+        for (auto &polygon : current)
+          if (area(polygon) > eps * tolerance(T(1e-4)) * gridDelta) {
+            pieces.push_back(std::move(polygon));
+            origin.push_back(e);
+          }
+      } else {
+        const Vec3D<T> a0 = s.nodes[s.elements[e][0]],
+                       a1 = s.nodes[s.elements[e][1]];
+        const Vec3D<T> d = a1 - a0;
+        std::vector<T> cuts = {T(0), T(1)};
+        for (const auto f : near) {
+          const Vec3D<T> b0 = o.nodes[o.elements[f][0]],
+                         b1 = o.nodes[o.elements[f][1]];
+          const Vec3D<T> g = b1 - b0;
+          const T det = d[0] * g[1] - d[1] * g[0];
+          if (std::abs(det) <=
+              T(1e-2) * tolerance(T(1e-12)) * Norm(d) * Norm(g))
+            continue;
+          const Vec3D<T> w = b0 - a0;
+          const T t = (w[0] * g[1] - w[1] * g[0]) / det;
+          const T u = (w[0] * d[1] - w[1] * d[0]) / det;
+          const T inside = tolerance(T(1e-12));
+          if (t > inside && t < T(1) - inside && u >= -inside &&
+              u <= T(1) + inside)
+            cuts.push_back(t);
+        }
+        std::sort(cuts.begin(), cuts.end());
+        for (std::size_t k = 0; k + 1 < cuts.size(); ++k)
+          if ((cuts[k + 1] - cuts[k]) * Norm(d) >
+              tolerance(T(1e-12)) * gridDelta) {
+            pieces.push_back({a0 + d * cuts[k], a0 + d * cuts[k + 1]});
+            origin.push_back(e);
+          }
+      }
+    }
+  }
+
+  // the surface of A op B', B' being B or its complement (surfaceB, turned
+  // by contourOf): the pieces of each operand's surface on the result's side
+  // of the other one; where the two coincide with the same orientation, A's
+  // piece stands for both
+  static Surface exactSurface(const Surface &surfaceA, const Surface &surfaceB,
+                              int extreme, T gridDelta) {
+    Surface result;
+    if (surfaceA.elements.empty() && surfaceB.elements.empty())
+      return result;
+    const T tolerance = BooleanOperation::tolerance(T(1e-9)) * gridDelta;
+    for (int side = 0; side < 2; ++side) {
+      const Surface &s = side == 0 ? surfaceA : surfaceB;
+      const Surface &o = side == 0 ? surfaceB : surfaceA;
+      std::vector<std::vector<Vec3D<T>>> pieces;
+      std::vector<std::size_t> origin;
+      cutPieces(s, o, gridDelta, pieces, origin);
+      std::vector<Vec3D<T>> centres(pieces.size());
+      for (std::size_t k = 0; k < pieces.size(); ++k) {
+        Vec3D<T> c{};
+        for (const auto &point : pieces[k])
+          c = c + point;
+        centres[k] = c * (T(1) / T(pieces[k].size()));
+      }
+      std::vector<T> distances;
+      std::vector<Vec3D<T>> otherNormals;
+      if (o.elements.empty())
+        distances.assign(pieces.size(), extreme > 0
+                                            ? -std::numeric_limits<T>::max()
+                                            : std::numeric_limits<T>::max());
+      else
+        signedDistances(o, centres, distances, otherNormals);
+      for (std::size_t k = 0; k < pieces.size(); ++k) {
+        const T d = distances[k];
+        bool keep;
+        if (std::abs(d) <= tolerance)
+          keep = side == 0 && !otherNormals.empty() &&
+                 DotProduct(s.normals[origin[k]], otherNormals[k]) > T(0);
+        else
+          keep = extreme > 0 ? d < 0 : d > 0;
+        if (!keep)
+          continue;
+        const auto &polygon = pieces[k];
+        const unsigned first = unsigned(result.nodes.size());
+        result.nodes.insert(result.nodes.end(), polygon.begin(), polygon.end());
+        if constexpr (D == 3) {
+          for (unsigned i = 1; i + 1 < polygon.size(); ++i) {
+            result.elements.push_back({first, first + i, first + i + 1});
+            result.normals.push_back(s.normals[origin[k]]);
+            result.operands.push_back(side);
+          }
+        } else {
+          result.elements.push_back({first, first + 1});
+          result.normals.push_back(s.normals[origin[k]]);
+          result.operands.push_back(side);
+        }
+      }
+    }
+    return result;
+  }
+
+  // closest point of p on an element
+  static Vec3D<T> closestOn(const Surface &surface,
+                            const std::array<unsigned, D> &element,
+                            const Vec3D<T> &p) {
+    if constexpr (D == 2) {
+      const Vec3D<T> a = surface.nodes[element[0]],
+                     b = surface.nodes[element[1]];
+      const Vec3D<T> d = b - a;
+      const T length2 = DotProduct(d, d);
+      T t = length2 > T(0) ? DotProduct(p - a, d) / length2 : T(0);
+      t = std::clamp(t, T(0), T(1));
+      return a + d * t;
+    } else {
+      // Ericson, Real-Time Collision Detection, 5.1.5
+      const Vec3D<T> a = surface.nodes[element[0]],
+                     b = surface.nodes[element[1]],
+                     c = surface.nodes[element[2]];
+      const Vec3D<T> ab = b - a, ac = c - a, ap = p - a;
+      const T d1 = DotProduct(ab, ap), d2 = DotProduct(ac, ap);
+      if (d1 <= 0 && d2 <= 0)
+        return a;
+      const Vec3D<T> bp = p - b;
+      const T d3 = DotProduct(ab, bp), d4 = DotProduct(ac, bp);
+      if (d3 >= 0 && d4 <= d3)
+        return b;
+      const T vc = d1 * d4 - d3 * d2;
+      if (vc <= 0 && d1 >= 0 && d3 <= 0)
+        return a + ab * (d1 / (d1 - d3));
+      const Vec3D<T> cp = p - c;
+      const T d5 = DotProduct(ab, cp), d6 = DotProduct(ac, cp);
+      if (d6 >= 0 && d5 <= d6)
+        return c;
+      const T vb = d5 * d2 - d1 * d6;
+      if (vb <= 0 && d2 >= 0 && d6 <= 0)
+        return a + ac * (d2 / (d2 - d6));
+      const T va = d3 * d6 - d5 * d4;
+      if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0)
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+      const T denominator = T(1) / (va + vb + vc);
+      return a + ab * (vb * denominator) + ac * (vc * denominator);
+    }
+  }
+
+  // the closest points and normals an operand's nodes store, by the cell of
+  // the point, the normals turned for a complement
+  struct Samples {
+    std::vector<Vec3D<T>> points, normals;
+    std::unordered_map<viennahrle::Index<D>, std::vector<unsigned>, IndexHash>
+        cells;
+  };
+
+  static Samples samplesOf(const SmartPointer<Domain<T, D>> &levelSet,
+                           bool turned, T gridDelta) {
+    Samples samples;
+    const auto &data = levelSet->getPointData();
+    const auto *closest =
+        data.getVectorData(FromSurfaceMesh<T, D>::closestPointsLabel, true);
+    const auto *normals =
+        data.getVectorData(FromSurfaceMesh<T, D>::surfaceNormalsLabel, true);
+    if (closest == nullptr || normals == nullptr)
+      return samples;
+    const std::size_t count = std::min(closest->size(), normals->size());
+    samples.points.reserve(count);
+    samples.normals.reserve(count);
+    for (std::size_t id = 0; id < count; ++id) {
+      Vec3D<T> normal = (*normals)[id];
+      if (turned)
+        for (auto &component : normal)
+          component = -component;
+      viennahrle::Index<D> cell;
+      for (int i = 0; i < D; ++i)
+        cell[i] = static_cast<viennahrle::IndexType>(
+            std::floor((*closest)[id][i] / gridDelta));
+      samples.cells[cell].push_back(unsigned(samples.points.size()));
+      samples.points.push_back((*closest)[id]);
+      samples.normals.push_back(normal);
+    }
+    return samples;
+  }
+
+  using ElementCells = std::unordered_map<viennahrle::Index<D>,
+                                          std::vector<std::size_t>, IndexHash>;
+
+  // the normal an operand's node near p stores, where it agrees with normal
+  // to 1e-9, in place of that of a facet of its dual contouring mesh, whose
+  // corners carry the rounding of their planes
+  static void storedNormal(const Samples &samples, const Vec3D<T> &p,
+                           T gridDelta, Vec3D<T> &normal) {
+    viennahrle::Index<D> cell, offset;
+    for (int i = 0; i < D; ++i) {
+      cell[i] =
+          static_cast<viennahrle::IndexType>(std::floor(p[i] / gridDelta));
+      offset[i] = -1;
+    }
+    while (true) {
+      viennahrle::Index<D> q = cell;
+      for (int i = 0; i < D; ++i)
+        q[i] += offset[i];
+      const auto found = samples.cells.find(q);
+      if (found != samples.cells.end())
+        for (const auto k : found->second)
+          if (Norm(samples.normals[k] - normal) <= tolerance(T(1e-9))) {
+            normal = samples.normals[k];
+            return;
+          }
+      int i = 0;
+      for (; i < D; ++i) {
+        if (++offset[i] <= 1)
+          break;
+        offset[i] = -1;
+      }
+      if (i == D)
+        return;
+    }
+  }
+
+  // the level set again from the exact surface of the result: every point of
+  // the combined values within half the band of the surface, its distance
+  // with the side of the combined value, its closest point, and the normal of
+  // the element there pointing most to its side (as FromSurfaceMesh), as its
+  // operand stores it (storedNormal); other point data carried by grid index
+  void rebuildFrom(const Surface &surface, const Samples (&samples)[2],
+                   int extreme) {
+    const auto &grid = levelSetA->getGrid();
+    const T gridDelta = grid.getGridDelta();
+    const int width = std::max(levelSetA->getLevelSetWidth(), 2);
+    const T halfWidth = T(0.5) * width;
+    std::vector<viennahrle::Index<D>> indices;
+    std::vector<T> sides;
+    std::vector<unsigned> oldIds;
+    for (viennahrle::ConstSparseIterator<hrleDomainType> it(
+             levelSetA->getDomain());
+         !it.isFinished(); it.next())
+      if (it.isDefined()) {
+        indices.push_back(it.getStartIndices());
+        sides.push_back(it.getValue());
+        oldIds.push_back(unsigned(it.getPointId()));
+      }
+    if (indices.empty())
+      return;
+    Eigen::MatrixXd V(surface.nodes.size(), D), P(indices.size(), D);
+    Eigen::MatrixXi F(surface.elements.size(), D);
+    for (std::size_t n = 0; n < surface.nodes.size(); ++n)
+      for (int i = 0; i < D; ++i)
+        V(n, i) = surface.nodes[n][i];
+    for (std::size_t e = 0; e < surface.elements.size(); ++e)
+      for (int q = 0; q < D; ++q)
+        F(e, q) = surface.elements[e][q];
+    for (std::size_t k = 0; k < indices.size(); ++k)
+      for (int i = 0; i < D; ++i)
+        P(k, i) = T(indices[k][i]) * gridDelta;
+    Eigen::VectorXd squared;
+    Eigen::VectorXi I;
+    Eigen::MatrixXd C;
+    igl::point_mesh_squared_distance(P, V, F, squared, I, C);
+    // the elements by cell, for the elements sharing a closest point
+    ElementCells cells;
+    for (std::size_t e = 0; e < surface.elements.size(); ++e) {
+      viennahrle::Index<D> lo, hi, c;
+      for (int i = 0; i < D; ++i) {
+        T a = surface.nodes[surface.elements[e][0]][i], b = a;
+        for (int q = 1; q < D; ++q) {
+          a = std::min(a, surface.nodes[surface.elements[e][q]][i]);
+          b = std::max(b, surface.nodes[surface.elements[e][q]][i]);
+        }
+        lo[i] = static_cast<viennahrle::IndexType>(std::floor(a / gridDelta));
+        hi[i] = static_cast<viennahrle::IndexType>(std::floor(b / gridDelta));
+      }
+      c = lo;
+      while (true) {
+        cells[c].push_back(e);
+        int i = 0;
+        for (; i < D; ++i) {
+          if (++c[i] <= hi[i])
+            break;
+          c[i] = lo[i];
+        }
+        if (i == D)
+          break;
+      }
+    }
+    std::vector<std::pair<viennahrle::Index<D>, T>> points;
+    typename PointData<T>::VectorDataType closestPoints, normals;
+    std::vector<unsigned> sources;
+    const T tolerance = BooleanOperation::tolerance(T(1e-9)) * gridDelta;
+    for (std::size_t k = 0; k < indices.size(); ++k) {
+      const T distance = std::sqrt(std::max(0.0, squared(k)));
+      if (distance > halfWidth * gridDelta * (1 + T(1e-9)))
+        continue;
+      Vec3D<T> x{}, c{};
+      for (int i = 0; i < D; ++i) {
+        x[i] = T(P(k, i));
+        c[i] = T(C(k, i));
+      }
+      // the side of the combined value; where that is 0 off the surface, on
+      // a face both operands bound and the operation removes as they lie on
+      // the same side of it (union) or on either side (intersection,
+      // relative complement), inside the union and outside the others
+      const T side = sides[k] < T(0)   ? T(-1)
+                     : sides[k] > T(0) ? T(1)
+                     : extreme < 0     ? T(-1)
+                                       : T(1);
+      std::size_t best = std::size_t(I(k));
+      if (distance > tolerance) {
+        const Vec3D<T> dir = (x - c) * (T(1) / distance);
+        T score = side * DotProduct(surface.normals[best], dir);
+        viennahrle::Index<D> cell;
+        for (int i = 0; i < D; ++i)
+          cell[i] =
+              static_cast<viennahrle::IndexType>(std::floor(c[i] / gridDelta));
+        viennahrle::Index<D> offset;
+        for (int i = 0; i < D; ++i)
+          offset[i] = -1;
+        while (true) {
+          viennahrle::Index<D> q = cell;
+          for (int i = 0; i < D; ++i)
+            q[i] += offset[i];
+          const auto found = cells.find(q);
+          if (found != cells.end())
+            for (const auto e : found->second) {
+              const Vec3D<T> on = closestOn(surface, surface.elements[e], x);
+              if (std::abs(Norm(x - on) - distance) > tolerance)
+                continue;
+              const T s = side * DotProduct(surface.normals[e], dir);
+              if (s > score) {
+                score = s;
+                best = e;
+              }
+            }
+          int i = 0;
+          for (; i < D; ++i) {
+            if (++offset[i] <= 1)
+              break;
+            offset[i] = -1;
+          }
+          if (i == D)
+            break;
+        }
+      }
+      T value = distance <= tolerance ? T(0) : side * distance / gridDelta;
+      Vec3D<T> normal = surface.normals[best];
+      if (surface.operands.size() == surface.elements.size())
+        storedNormal(samples[surface.operands[best]], c, gridDelta, normal);
+      points.emplace_back(indices[k], value);
+      closestPoints.push_back(c);
+      normals.push_back(normal);
+      sources.push_back(oldIds[k]);
+    }
+    // other point data of the combined values, by grid index
+    auto &old = levelSetA->getPointData();
+    std::vector<std::pair<std::string, typename PointData<T>::ScalarDataType>>
+        scalars;
+    std::vector<std::pair<std::string, typename PointData<T>::VectorDataType>>
+        vectors;
+    auto carried = [](const std::string &label) {
+      return label != FromSurfaceMesh<T, D>::closestPointsLabel &&
+             label != FromSurfaceMesh<T, D>::surfaceNormalsLabel &&
+             label.rfind("Hermite", 0) != 0;
+    };
+    for (unsigned l = 0; l < old.getScalarDataSize(); ++l)
+      if (carried(old.getScalarDataLabel(l))) {
+        typename PointData<T>::ScalarDataType data;
+        for (const auto id : sources)
+          data.push_back(old.getScalarData(l)->at(id));
+        scalars.emplace_back(old.getScalarDataLabel(l), std::move(data));
+      }
+    for (unsigned l = 0; l < old.getVectorDataSize(); ++l)
+      if (carried(old.getVectorDataLabel(l))) {
+        typename PointData<T>::VectorDataType data;
+        for (const auto id : sources)
+          data.push_back(old.getVectorData(l)->at(id));
+        vectors.emplace_back(old.getVectorDataLabel(l), std::move(data));
+      }
+    auto rebuilt = SmartPointer<Domain<T, D>>::New(grid);
+    rebuilt->setNormalization(NormalizationEnum::EUCLIDEAN);
+    rebuilt->setLevelSetWidth(width);
+    // the points are in the order of the grid, which is their point id order
+    rebuilt->insertPoints(points, false);
+    rebuilt->getDomain().segment();
+    rebuilt->finalize(width);
+    auto &data = rebuilt->getPointData();
+    data.clear();
+    data.insertNextVectorData(std::move(closestPoints),
+                              FromSurfaceMesh<T, D>::closestPointsLabel);
+    data.insertNextVectorData(std::move(normals),
+                              FromSurfaceMesh<T, D>::surfaceNormalsLabel);
+    for (auto &[label, values] : scalars)
+      data.insertNextScalarData(std::move(values), label);
+    for (auto &[label, values] : vectors)
+      data.insertNextVectorData(std::move(values), label);
+    levelSetA->deepCopy(rebuilt);
+  }
 
   // extreme: 1 where the result is the maximum of the operands, -1 where the
   // minimum, 0 for a custom comparator
@@ -120,9 +817,12 @@ private:
     // list of indices into the old pointData vector
     std::vector<std::vector<unsigned>> newDataSourceIds;
     std::vector<std::vector<bool>> newDataLS;
+    // whether the other operand has a value there too
+    std::vector<std::vector<bool>> otherDefined;
     if (updateData) {
       newDataSourceIds.resize(newDomain.getNumberOfSegments());
       newDataLS.resize(newDataSourceIds.size());
+      otherDefined.resize(newDataSourceIds.size());
     }
     // the nodes whose value comes from B beyond A's (cutTolerance), for the
     // Hermite data of a Euclidean result
@@ -163,6 +863,8 @@ private:
             // if taken from A, set to true
             const bool originLS = comparison.second;
             newDataLS[p].push_back(originLS);
+            otherDefined[p].push_back(originLS ? itB.isDefined()
+                                               : itA.isDefined());
             const auto originPointId =
                 (originLS) ? itA.getPointId() : itB.getPointId();
             newDataSourceIds[p].push_back(originPointId);
@@ -195,6 +897,9 @@ private:
       newDataSourceIds[0].insert(newDataSourceIds[0].end(),
                                  newDataSourceIds[i].begin(),
                                  newDataSourceIds[i].end());
+
+      otherDefined[0].insert(otherDefined[0].end(), otherDefined[i].begin(),
+                             otherDefined[i].end());
     }
 
     // transfer data from the old LSs to new LS
@@ -288,6 +993,108 @@ private:
       Prune<T, D>(newlsDomain).apply();
     }
 
+    // the surfaces of the operands, the second one turned for its complement:
+    // the dual contouring meshes of their Hermite data, before A changes.
+    // Both operands store Hermite data or have no points: the crossings of
+    // an operand with values alone, as the lower level sets Advect adjusts to
+    // its band, lie off its surface next to corners, and the result is
+    // reinitialized from the crossings of the operands. Closest points across
+    // a periodic boundary lie in another frame: periodic domains are rebuilt
+    // the same way
+    bool periodic = false;
+    for (int k = 0; k < D; ++k)
+      periodic = periodic || grid.isBoundaryPeriodic(k);
+    auto exactOperand = [](const SmartPointer<Domain<T, D>> &levelSet) {
+      return storesHermiteData(levelSet) || levelSet->getNumberOfPoints() == 0;
+    };
+    const bool exactPath = hermite && extreme != 0 && !periodic &&
+                           exactOperand(levelSetA) && exactOperand(levelSetB);
+    Surface surfaceA, surfaceB;
+    if (exactPath) {
+      surfaceA = contourOf(levelSetA, false);
+      surfaceB = contourOf(levelSetB, negateB);
+    }
+
+    // a node whose value comes from an operand whose closest point lies on the
+    // result's side of the other operand (inside it for a maximum, outside it
+    // for a minimum, by the signed distance to the other's surface) has that
+    // point as the result's closest point and keeps the operand's Hermite
+    // data, which are exact also where the operand is curved and its dual
+    // contouring mesh is not
+    // the planes the operands' nodes store, for the normals of the rebuilt
+    // nodes
+    Samples samples[2];
+    if (exactPath) {
+      samples[0] = samplesOf(levelSetA, false, T(grid.getGridDelta()));
+      samples[1] = samplesOf(levelSetB, negateB, T(grid.getGridDelta()));
+    }
+    KeptMap kept;
+    if (exactPath && updateData) {
+      const auto &AData = levelSetA->getPointData();
+      const auto &BData = levelSetB->getPointData();
+      // the stored closest points and normals of the operands, which an
+      // operand without points may lack
+      const typename PointData<T>::VectorDataType *closest[2] = {
+          AData.getVectorData(FromSurfaceMesh<T, D>::closestPointsLabel, true),
+          BData.getVectorData(FromSurfaceMesh<T, D>::closestPointsLabel, true)};
+      const typename PointData<T>::VectorDataType *normals[2] = {
+          AData.getVectorData(FromSurfaceMesh<T, D>::surfaceNormalsLabel, true),
+          BData.getVectorData(FromSurfaceMesh<T, D>::surfaceNormalsLabel,
+                              true)};
+      // the nodes by the operand their value comes from (0: A, 1: B), where
+      // the other's value there is known or would lie beyond its band, as
+      // the value comes from the nearer surface only then (an operand of a
+      // narrower band leaves it out at the others)
+      const T halfWidths[2] = {
+          T(0.5) * T(std::max(levelSetA->getLevelSetWidth(), 2)),
+          T(0.5) * T(std::max(levelSetB->getLevelSetWidth(), 2))};
+      std::vector<std::pair<viennahrle::Index<D>, Kept>> candidates[2];
+      std::vector<Vec3D<T>> points[2];
+      for (viennahrle::ConstSparseIterator<hrleDomainType> it(newDomain);
+           !it.isFinished(); it.next()) {
+        if (!it.isDefined())
+          continue;
+        const auto j = it.getPointId();
+        const int side = newDataLS[0][j] ? 0 : 1;
+        if (closest[side] == nullptr || normals[side] == nullptr ||
+            (!otherDefined[0][j] &&
+             std::abs(it.getValue()) > halfWidths[1 - side]))
+          continue;
+        const auto id = newDataSourceIds[0][j];
+        Kept data{closest[side]->at(id), normals[side]->at(id), it.getValue()};
+        if (side == 1 && negateB)
+          for (auto &component : data.normal)
+            component = -component;
+        candidates[side].emplace_back(it.getStartIndices(), data);
+        points[side].push_back(data.point);
+      }
+      // a closest point on the other's surface lies on the result's where the
+      // two surfaces face the same way there, as on a face both bound, and
+      // not where they face each other, as on a face the relative complement
+      // removes together with the other
+      const T tolerance =
+          BooleanOperation::tolerance(T(1e-6)) * T(grid.getGridDelta());
+      for (int side = 0; side < 2; ++side) {
+        // an operand without a surface is inside or outside everywhere, and
+        // the nodes of the result all take their values from the other
+        const Surface &other = side == 0 ? surfaceB : surfaceA;
+        std::vector<T> distances;
+        std::vector<Vec3D<T>> otherNormals;
+        if (!other.elements.empty())
+          signedDistances(other, points[side], distances, otherNormals);
+        for (std::size_t k = 0; k < candidates[side].size(); ++k) {
+          bool keep = other.elements.empty();
+          if (!keep && std::abs(distances[k]) <= tolerance)
+            keep = DotProduct(candidates[side][k].second.normal,
+                              otherNormals[k]) > T(0);
+          else if (!keep)
+            keep = extreme > 0 ? distances[k] < T(0) : distances[k] > T(0);
+          if (keep)
+            kept.emplace(candidates[side][k].first, candidates[side][k].second);
+        }
+      }
+    }
+
     // the Hermite data of the edges the operands cross, before A changes
     typename ToDualContouringMesh<T, D>::EdgeData edgeData;
     if (hermite && extreme != 0) {
@@ -343,6 +1150,11 @@ private:
       };
     }
 
+    // the exact surface of the result from the operands' surfaces
+    Surface exact;
+    if (exactPath)
+      exact = exactSurface(surfaceA, surfaceB, extreme, T(grid.getGridDelta()));
+
     levelSetA->deepCopy(newlsDomain);
 
     if (hermite) {
@@ -355,9 +1167,56 @@ private:
       for (int k = int(data.getVectorDataSize()) - 1; k >= 0; --k)
         if (data.getVectorDataLabel(k).rfind("Hermite", 0) == 0)
           data.eraseVectorData(k);
-      Reinitialize<T, D> reinitialize(levelSetA);
-      reinitialize.setEdgeData(edgeData);
-      reinitialize.apply();
+      if (exactPath && !exact.elements.empty()) {
+        rebuildFrom(exact, samples, extreme);
+      } else {
+        Reinitialize<T, D> reinitialize(levelSetA);
+        reinitialize.setEdgeData(edgeData);
+        reinitialize.apply();
+      }
+      auto &result = levelSetA->getPointData();
+      auto *closest =
+          result.getVectorData(FromSurfaceMesh<T, D>::closestPointsLabel, true);
+      auto *normals = result.getVectorData(
+          FromSurfaceMesh<T, D>::surfaceNormalsLabel, true);
+      if (!kept.empty() && closest != nullptr && normals != nullptr)
+        for (viennahrle::SparseIterator<hrleDomainType> it(
+                 levelSetA->getDomain());
+             !it.isFinished(); it.next()) {
+          if (!it.isDefined())
+            continue;
+          const auto found = kept.find(it.getStartIndices());
+          if (found == kept.end())
+            continue;
+          // the operand's value and closest point, which keep the rounding
+          // of the operand, the same in every row of a level set constant
+          // along an axis; where the rebuilt point agrees with it to
+          // round-off, the normal of the two that points more to the side of
+          // the node, as at an edge of the result's surface through that
+          // point or at a vertex of the facets that cut a curved part
+          const auto id = it.getPointId();
+          const T gridDelta = grid.getGridDelta();
+          T off = std::abs(it.getDefinedValue() - found->second.value);
+          for (int k = 0; k < D; ++k)
+            off = std::max(
+                off, std::abs((*closest)[id][k] - found->second.point[k]) /
+                         gridDelta);
+          bool operandNormal = true;
+          if (off <= tolerance(T(1e-9))) {
+            Vec3D<T> towards{};
+            for (int k = 0; k < D; ++k)
+              towards[k] = (it.getStartIndices()[k] * gridDelta -
+                            found->second.point[k]) *
+                           (it.getDefinedValue() < T(0) ? T(-1) : T(1));
+            operandNormal =
+                DotProduct(found->second.normal, towards) >
+                DotProduct((*normals)[id], towards) + T(1e-12) * gridDelta;
+          }
+          it.getDefinedValue() = found->second.value;
+          (*closest)[id] = found->second.point;
+          if (operandNormal)
+            (*normals)[id] = found->second.normal;
+        }
     }
   }
 

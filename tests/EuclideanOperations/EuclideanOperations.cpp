@@ -454,6 +454,53 @@ template <int D> int check(double gridDelta) {
       return fail(D, "fin taken out of fin and slab " + f.name);
   }
 
+  // a block standing on a slab: their union removes the face both bound,
+  // and its nodes lie inside, as far from the surface as from the edges
+  // where the block's walls meet the slab's top
+  {
+    const std::array<Point, 3> identity = {
+        {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}}};
+    Point slabHalf{8. * s, 8. * s, 8. * s}, slabCentre{0., 0., 0.},
+        blockHalf{3. * s, 3. * s, 3. * s}, blockCentre{0., 0., 0.};
+    slabHalf[D - 1] = 2.5 * s;
+    slabCentre[D - 1] = -2.5 * s;
+    blockHalf[D - 1] = 2. * s;
+    blockCentre[D - 1] = 2. * s;
+    const RotatedBox<D> slab(slabHalf, slabCentre, identity),
+        block(blockHalf, blockCentre, identity);
+    auto a = levelSet<D>({slab}, gridDelta, extent);
+    ls::BooleanOperation<double, D>(a, levelSet<D>({block}, gridDelta, extent),
+                                    ls::BooleanOperationEnum::UNION)
+        .apply();
+    double error = 0.;
+    int count = 0;
+    for (viennahrle::ConstSparseIterator<
+             typename ls::Domain<double, D>::DomainType>
+             it(a->getDomain());
+         !it.isFinished(); it.next()) {
+      const auto &k = it.getStartIndices();
+      bool shared = it.isDefined() && k[D - 1] == 0;
+      double inward = 1e300;
+      for (int i = 0; i < D - 1; ++i) {
+        shared = shared && std::abs(k[i]) < 3;
+        inward = std::min(inward, 3. - std::abs(k[i]));
+      }
+      if (!shared)
+        continue;
+      error = std::max(error, std::abs(it.getValue() + inward));
+      ++count;
+    }
+    const auto exactOutside = [&](const Point &p) {
+      return std::min(slab.sdf(p), block.sdf(p));
+    };
+    const auto outside = [](double e) { return e > 0.; };
+    if (!euclidean(a) || count == 0 ||
+        !report("block on slab, the face both bound", error) ||
+        !report("block on slab, values outside",
+                valueError<D>(a, exactOutside, outside)))
+      return fail(D, "block on slab");
+  }
+
   // INVERT turns values and normals, closest points stay
   {
     auto a = levelSet<D>({A}, gridDelta);
