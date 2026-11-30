@@ -25,6 +25,10 @@ struct OxidationMaskParameters {
   // linear viscosity).  Si3N4: OxidationPresets::siliconNitrideMask.
   double viscosity = 0.;
   double shearActivationVolume = 0.;
+  // Built-in stress of the film (Pa, tension positive), equibiaxial in the
+  // film plane with no normal component and held constant
+  // (OxidationDeformationParameters::nitrideIntrinsicStress).  0 = stress-free.
+  double intrinsicStress = 0.;
 };
 
 /// Carries a mechanically transparent (barrier-only) mask along with the oxide

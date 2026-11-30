@@ -917,6 +917,65 @@ private:
         break;
     }
 
+    // A grid point between the oxide and the mask that neither level set
+    // claims is oxide.  The oxide top (ambient level set) and the mask are
+    // advected separately; where both are tilted their staircases can step
+    // in neighbouring columns and leave one grid point between an oxide node
+    // and the mask although the film rests on the oxide.  Left out, that
+    // point is gas: the oxide node next to it gets an ambient face at C*,
+    // some 300x the oxidant flux that reaches the Si under the film, for as
+    // long as the gap lasts (one substep; it wrote a bump 250 nm under a
+    // 60-cycle Al2O3 film into the Drob LOCOS runs, front speed x14).  As
+    // oxide, the point takes the mask boundary condition on its mask side
+    // (meshed mask: an internal face to the mask node).
+    if (maskInterface != nullptr) {
+      std::vector<IndexType> gapPoints;
+      IndexType gap = minIndex;
+      while (true) {
+        if (lookupNode(gap) == noNode &&
+            betweenOxideAndMask(gap, maskIt, meshMask) &&
+            reactionSign * valueAt(reactionIt, gap) >= -T(1e-9) &&
+            !isInsideMask(maskIt, gap))
+          gapPoints.push_back(gap);
+        if (!increment(gap))
+          break;
+      }
+      for (const auto &point : gapPoints) {
+        nodeLookupFlat[linearIndex(point)] = nodes.size();
+        T seedConc = parameters.equilibriumConcentration;
+        auto cacheIt =
+            concentrationCache_.find(detail::gridIndexHash<D>(point));
+        if (cacheIt != concentrationCache_.end() &&
+            std::isfinite(cacheIt->second))
+          seedConc = cacheIt->second;
+        Node newNode{point, seedConc};
+        if (parameters.reactionRateRatio111 != T(1) ||
+            parameters.reactionActivationVolume != T(0))
+          newNode.siNormal = computeSiNormal(point, reactionIt);
+        nodes.push_back(newNode);
+      }
+      if (!gapPoints.empty()) {
+        std::string where;
+        for (std::size_t k = 0; k < std::min<std::size_t>(gapPoints.size(), 4);
+             ++k) {
+          where += k ? ", (" : " at (";
+          for (unsigned d = 0; d < D; ++d)
+            where += (d ? " " : "") +
+                     std::to_string(static_cast<double>(gapPoints[k][d]) *
+                                    static_cast<double>(gridDelta));
+          where += ")";
+        }
+        if (gapPoints.size() > 4)
+          where += ", ...";
+        Logger::getInstance()
+            .addInfo("OxidationDiffusion: " +
+                     std::to_string(gapPoints.size()) +
+                     " grid point(s) between the oxide and the mask taken "
+                     "as oxide" + where + " um.")
+            .print();
+      }
+    }
+
     // Precompute per-face boundary intersections into flat face-major arrays.
     // Level-set positions are fixed during the inner solve; one pass per
     // apply().
@@ -2150,6 +2209,30 @@ private:
     if (maskInterface == nullptr)
       return false;
     return maskSign * valueAt(maskIt, index) >= 0.;
+  }
+
+  // An oxide node on one side and the mask on the opposite side along some
+  // axis (see buildNodes): a mask node if the mask is meshed, else a point
+  // inside the mask level set.
+  bool betweenOxideAndMask(const IndexType &index, ConstSparseIterator &maskIt,
+                           bool meshMask) const {
+    for (unsigned d = 0; d < D; ++d) {
+      IndexType lower = index, upper = index;
+      --lower[d];
+      ++upper[d];
+      const std::size_t a = lookupNode(lower);
+      const std::size_t b = lookupNode(upper);
+      if (meshMask) {
+        if (a != noNode && b != noNode && nodes[a].inMask != nodes[b].inMask)
+          return true;
+      } else if ((a != noNode && b == noNode && inBounds(upper) &&
+                  isInsideMask(maskIt, upper)) ||
+                 (b != noNode && a == noNode && inBounds(lower) &&
+                  isInsideMask(maskIt, lower))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   T valueAtMask(ConstSparseIterator &maskIt, const IndexType &index) const {

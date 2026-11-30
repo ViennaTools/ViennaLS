@@ -177,7 +177,9 @@ inline void bindOxidationSharedTypes(py::module &module) {
       .def_readwrite("poissonRatio", &OxidationMaskParameters::poissonRatio)
       .def_readwrite("viscosity", &OxidationMaskParameters::viscosity)
       .def_readwrite("shearActivationVolume",
-                     &OxidationMaskParameters::shearActivationVolume);
+                     &OxidationMaskParameters::shearActivationVolume)
+      .def_readwrite("intrinsicStress",
+                     &OxidationMaskParameters::intrinsicStress);
 
   py::class_<OxidationCouplingParameters>(module, "OxidationCouplingParameters",
                                           py::module_local())

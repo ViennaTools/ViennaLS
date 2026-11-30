@@ -577,6 +577,8 @@ private:
         stepDeformationParams.nitrideViscosity = maskParams.viscosity;
         stepDeformationParams.nitrideShearActivationVolume =
             maskParams.shearActivationVolume;
+        stepDeformationParams.nitrideIntrinsicStress =
+            maskParams.intrinsicStress;
       }
 
       // --- Coupled diffusion + deformation solve ---

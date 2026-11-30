@@ -87,6 +87,11 @@ struct OxidationDeformationParameters {
   // nitride's shear stress like the oxide's (Eyring, eta_N x / sinh x).
   double nitrideViscosity = 0.;
   double nitrideShearActivationVolume = 0.;
+  // Built-in stress of the nitride film (Pa, tension positive): equibiaxial
+  // in the film plane with no normal component, held in the film's current
+  // frame (it turns with the film as the film bends and does not relax).
+  // 0 = stress-free film.
+  double nitrideIntrinsicStress = 0.;
   std::size_t maxGridPoints = 5000000;
   int material = -1;
 };
@@ -191,6 +196,10 @@ private:
   std::vector<std::array<T, 9>> nitrideStressEnd_;
   std::vector<std::array<T, 9>> nitrideStressAdvected_;
   bool nitrideStressAdvectedValid_ = false;
+  // Built-in film stress (nitrideIntrinsicStress): per node (zero off the
+  // film) and per corner (the corner pair's shear component).
+  std::vector<std::array<T, 9>> nitrideIntrinsic_;
+  std::vector<T> macCornerIntrinsic_;
   // Maxwell oxide: the end-of-step deviatoric stress per node (shear
   // components the mean of the surrounding corners), and that stress carried
   // with the flow.
@@ -402,6 +411,244 @@ public:
     return i < nitrideStartNode_.size() ? nitrideStartNode_[i] : zero;
   }
 
+  // Built-in film stress.  A deposited film carries an in-plane stress of
+  // its own (densification or crystallisation, thermal mismatch),
+  // equibiaxial in the film plane with no normal component:
+  //   sigma_int = sigma_0 (I - n n),   n the local film normal
+  // (in 2-D plane strain: sigma_0 along the film and out of plane).  It is
+  // held in the film's current frame, so it turns with the film as the film
+  // bends, and it stays out of the stored stress history, which is carried
+  // without rotation.  It enters the momentum balance through the film's
+  // memory stress: where the film is curved its divergence pushes on or
+  // pulls the oxide, and at the film's free end the traction-free surface
+  // removes it, so the end pulls (tension) or pushes (compression) along the
+  // film.  The output stress (MaskStressR*) includes it.  The mask level set
+  // is defined only a few cells into the film, so n at a film node is the
+  // dominant direction of the band's gradient outer products g g^T summed
+  // over a window about one film thickness wide: both faces give the same
+  // n n^T, and within the window the top and bottom faces outweigh the end.
+  bool intrinsicNitride() const {
+    return monolithicNitride() &&
+           deformationParameters.nitrideIntrinsicStress != 0.;
+  }
+  const std::array<T, 9> &nitrideIntrinsicOf(std::size_t i) const {
+    static const std::array<T, 9> zero{};
+    return i < nitrideIntrinsic_.size() ? nitrideIntrinsic_[i] : zero;
+  }
+  T macCornerIntrinsicOf(std::size_t k) const {
+    return k < macCornerIntrinsic_.size() ? macCornerIntrinsic_[k] : T(0);
+  }
+
+  void computeNitrideIntrinsic() {
+    nitrideIntrinsic_.clear();
+    if (!intrinsicNitride())
+      return;
+    const std::size_t n = nodes.size();
+    nitrideIntrinsic_.assign(n, std::array<T, 9>{});
+    // Depth of each film node in face steps from the nearest point that is
+    // not film; the deepest node lies about half a film thickness in.
+    auto filmNeighbour = [&](const IndexType &index, unsigned d, int off) {
+      IndexType nb = index;
+      nb[d] += off;
+      const std::size_t j = macNode(nb);
+      return (j != noNode && nodes[j].nitride) ? j : noNode;
+    };
+    std::vector<int> depth(n, 0);
+    std::vector<std::size_t> front, next;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!nodes[i].nitride)
+        continue;
+      bool surface = false;
+      for (unsigned d = 0; d < D; ++d)
+        for (int off : {-1, 1})
+          if (filmNeighbour(nodes[i].index, d, off) == noNode)
+            surface = true;
+      if (surface) {
+        depth[i] = 1;
+        front.push_back(i);
+      }
+    }
+    int maxDepth = front.empty() ? 0 : 1;
+    while (!front.empty()) {
+      next.clear();
+      for (const std::size_t i : front)
+        for (unsigned d = 0; d < D; ++d)
+          for (int off : {-1, 1}) {
+            const std::size_t j = filmNeighbour(nodes[i].index, d, off);
+            if (j == noNode || depth[j] != 0)
+              continue;
+            depth[j] = depth[i] + 1;
+            maxDepth = std::max(maxDepth, depth[j]);
+            next.push_back(j);
+          }
+      front.swap(next);
+    }
+    const long window = std::clamp(2L * maxDepth, 3L, 64L);
+
+    // Mask level set over the solve box (NaN outside its band).
+    std::size_t total = 1;
+    for (unsigned d = 0; d < D; ++d)
+      total *= extents[d];
+    std::vector<T> phi(total, std::numeric_limits<T>::quiet_NaN());
+    for (ConstSparseIterator it(maskInterface->getDomain()); !it.isFinished();
+         ++it) {
+      if (!it.isDefined())
+        continue;
+      const IndexType idx = it.getStartIndices();
+      if (inBounds(idx))
+        phi[linearIndex(idx)] = it.getValue();
+    }
+
+    // Summed-area table of g g^T / |g|^2 (upper triangle) and a count, over
+    // the box with one leading zero layer per direction.
+    constexpr unsigned M = D * (D + 1) / 2 + 1;
+    std::array<std::size_t, D> ext1{}, s1{};
+    std::size_t total1 = 1;
+    for (unsigned d = 0; d < D; ++d) {
+      ext1[d] = extents[d] + 1;
+      s1[d] = total1;
+      total1 *= ext1[d];
+    }
+    std::vector<std::array<T, M>> sat(total1, std::array<T, M>{});
+    IndexType idx = minIndex;
+    do {
+      if (std::isnan(phi[linearIndex(idx)]))
+        continue;
+      std::array<T, D> g{};
+      bool ok = true;
+      for (unsigned d = 0; d < D && ok; ++d) {
+        IndexType a = idx, b = idx;
+        --a[d];
+        ++b[d];
+        if (!inBounds(a) || !inBounds(b)) {
+          ok = false;
+          break;
+        }
+        const T pa = phi[linearIndex(a)];
+        const T pb = phi[linearIndex(b)];
+        if (std::isnan(pa) || std::isnan(pb))
+          ok = false;
+        else
+          g[d] = T(0.5) * (pb - pa);
+      }
+      T g2 = T(0);
+      for (unsigned d = 0; d < D; ++d)
+        g2 += g[d] * g[d];
+      if (!ok || g2 <= T(0.25)) // keep regular band points (|grad phi| ~ 1)
+        continue;
+      std::size_t s = 0;
+      for (unsigned d = 0; d < D; ++d)
+        s += static_cast<std::size_t>(idx[d] - minIndex[d] + 1) * s1[d];
+      unsigned m = 0;
+      for (unsigned a = 0; a < D; ++a)
+        for (unsigned b = a; b < D; ++b)
+          sat[s][m++] = g[a] * g[b] / g2;
+      sat[s][M - 1] = T(1);
+    } while (increment(idx));
+    for (unsigned d = 0; d < D; ++d)
+      for (std::size_t s = 0; s < total1; ++s)
+        if ((s / s1[d]) % ext1[d] != 0)
+          for (unsigned m = 0; m < M; ++m)
+            sat[s][m] += sat[s - s1[d]][m];
+
+    const T sigma0 = T(deformationParameters.nitrideIntrinsicStress);
+#pragma omp parallel for schedule(static)
+    for (std::size_t i = 0; i < n; ++i) {
+      if (!nodes[i].nitride)
+        continue;
+      std::array<std::size_t, D> lo{}, hi{};
+      for (unsigned d = 0; d < D; ++d) {
+        const long c = static_cast<long>(nodes[i].index[d] - minIndex[d]);
+        lo[d] = static_cast<std::size_t>(std::max(c - window, 0L));
+        hi[d] = static_cast<std::size_t>(
+            std::min(c + window, static_cast<long>(extents[d]) - 1L));
+      }
+      std::array<T, M> sum{};
+      for (unsigned corner = 0; corner < (1u << D); ++corner) {
+        std::size_t s = 0;
+        T sign = T(1);
+        for (unsigned d = 0; d < D; ++d) {
+          if ((corner >> d) & 1u) {
+            s += lo[d] * s1[d];
+            sign = -sign;
+          } else {
+            s += (hi[d] + 1) * s1[d];
+          }
+        }
+        for (unsigned m = 0; m < M; ++m)
+          sum[m] += sign * sat[s][m];
+      }
+      std::array<T, 9> N{};
+      unsigned m = 0;
+      for (unsigned a = 0; a < D; ++a)
+        for (unsigned b = a; b < D; ++b) {
+          N[tensorIndex(a, b)] = N[tensorIndex(b, a)] = sum[m];
+          ++m;
+        }
+      std::array<T, 3> nrm{T(0), T(0), T(0)};
+      if (sum[M - 1] < T(0.5)) {
+        nrm[D - 1] = T(1); // no band in reach: a film parallel to the wafer
+      } else if constexpr (D == 2) {
+        const T angle = T(0.5) * std::atan2(T(2) * N[tensorIndex(0, 1)],
+                                            N[tensorIndex(0, 0)] -
+                                                N[tensorIndex(1, 1)]);
+        nrm[0] = std::cos(angle);
+        nrm[1] = std::sin(angle);
+      } else {
+        // power iteration from the largest column of N
+        unsigned best = 0;
+        T bestNorm = T(-1);
+        for (unsigned c = 0; c < 3; ++c) {
+          T col = T(0);
+          for (unsigned r = 0; r < 3; ++r)
+            col += N[tensorIndex(r, c)] * N[tensorIndex(r, c)];
+          if (col > bestNorm) {
+            bestNorm = col;
+            best = c;
+          }
+        }
+        std::array<T, 3> v{N[tensorIndex(0, best)], N[tensorIndex(1, best)],
+                           N[tensorIndex(2, best)]};
+        for (int iter = 0; iter < 50; ++iter) {
+          std::array<T, 3> w{};
+          for (unsigned r = 0; r < 3; ++r)
+            for (unsigned c = 0; c < 3; ++c)
+              w[r] += N[tensorIndex(r, c)] * v[c];
+          const T len = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+          if (!(len > T(0)))
+            break;
+          for (unsigned r = 0; r < 3; ++r)
+            v[r] = w[r] / len;
+        }
+        const T len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (len > T(0))
+          for (unsigned r = 0; r < 3; ++r)
+            nrm[r] = v[r] / len;
+        else
+          nrm[D - 1] = T(1);
+      }
+      auto &S = nitrideIntrinsic_[i];
+      for (unsigned r = 0; r < 3; ++r)
+        for (unsigned c = 0; c < 3; ++c)
+          S[tensorIndex(r, c)] =
+              sigma0 * ((r == c ? T(1) : T(0)) - nrm[r] * nrm[c]);
+    }
+
+    static bool reported = false;
+    if (!reported) {
+      reported = true;
+      Logger::getInstance()
+          .addInfo("OxidationDeformation: built-in film stress " +
+                   std::to_string(sigma0 * T(1e-9)) +
+                   " GPa in the film plane (orientation window " +
+                   std::to_string(window) + " cells)" +
+                   (viscousNitride() ? "; it is held and does not creep"
+                                     : "") +
+                   ".")
+          .print();
+    }
+  }
+
   BoundaryIntersection nitrideBoundaryIntersection(
       ConstSparseIterator &reactionIt, ConstSparseIterator &maskIt,
       const IndexType &inside, const IndexType &outside) const {
@@ -598,7 +845,10 @@ public:
       if (j != noNode && nodes[j].nitride &&
           j < nitrideStressAdvected_.size()) {
         const auto &h = nitrideStressAdvected_[j];
-        const auto &e = nitrideStressEnd_[j];
+        std::array<T, 9> e = nitrideStressEnd_[j];
+        if (intrinsicNitride()) // output the physical stress
+          for (unsigned k = 0; k < 9; ++k)
+            e[k] += nitrideIntrinsicOf(j)[k];
         hist0.push_back({h[0], h[1], h[2]});
         hist1.push_back({h[3], h[4], h[5]});
         hist2.push_back({h[6], h[7], h[8]});
@@ -1232,6 +1482,30 @@ public:
 
       if (!increment(index))
         break;
+    }
+
+    // A grid point between an oxide node and a nitride node that neither
+    // level set claims is oxide (the same gap as in
+    // OxidationDiffusion::buildNodes).  The oxide top and the mask are
+    // advected separately; where both are tilted their staircases can leave
+    // one grid point between them although the film rests on the oxide.
+    // Left out, that point is gas: the oxide top and the nitride bottom there
+    // become traction-free and lose contact for the substep.
+    if (mono) {
+      std::vector<IndexType> gapPoints;
+      IndexType gap = minIndex;
+      while (true) {
+        if (lookupNode(gap) == noNode && betweenOxideAndNitride(gap) &&
+            static_cast<T>(reactionSign) * valueAt(reactionIt, gap) >=
+                T(-1e-9))
+          gapPoints.push_back(gap);
+        if (!increment(gap))
+          break;
+      }
+      for (const auto &point : gapPoints) {
+        nodeLookupFlat[linearIndex(point)] = nodes.size();
+        nodes.push_back({point});
+      }
     }
 
     // Precompute per-face boundary intersections into flat face-major arrays.
@@ -1939,15 +2213,20 @@ public:
   }
 
   // Normal memory stress (component d) of node j, scaled: oxide decay S_start,
-  // nitride sigma_start (Maxwell: decayed deviator, elastic mean stress).
+  // nitride sigma_start (Maxwell: decayed deviator, elastic mean stress) plus
+  // the held built-in film stress.
   T macNodeMemory(std::size_t j, unsigned d) const {
     if (nodes[j].nitride) {
       const auto &start = nitrideStartOf(j);
-      if (!viscousNitride())
-        return start[tensorIndex(d, d)];
-      const T decay = nitrideDecayFor(nitrideNodeViscosity(j));
-      const T mean = (start[0] + start[4] + start[8]) / T(3);
-      return decay * start[tensorIndex(d, d)] + (T(1) - decay) * mean;
+      T memory = start[tensorIndex(d, d)];
+      if (viscousNitride()) {
+        const T decay = nitrideDecayFor(nitrideNodeViscosity(j));
+        const T mean = (start[0] + start[4] + start[8]) / T(3);
+        memory = decay * start[tensorIndex(d, d)] + (T(1) - decay) * mean;
+      }
+      if (intrinsicNitride())
+        memory += nitrideIntrinsicOf(j)[tensorIndex(d, d)];
+      return memory;
     }
     return nodeDecay(j) * startStress_[j][tensorIndex(d, d)];
   }
@@ -2140,6 +2419,34 @@ public:
     }
   }
 
+  // Built-in film stress at the corners: the corner pair's shear component,
+  // the mean over the corner's points (oxide points count zero).
+  void macLoadCornerIntrinsic() {
+    macCornerIntrinsic_.clear();
+    if (!intrinsicNitride())
+      return;
+    macCornerIntrinsic_.assign(macCorners_.size(), T(0));
+    for (std::size_t k = 0; k < macCorners_.size(); ++k) {
+      unsigned c, e;
+      macPairDirs(macCorners_[k].first, c, e);
+      const IndexType &lo = macCorners_[k].second;
+      T sum = T(0);
+      int cnt = 0;
+      for (int bc = 0; bc <= 1; ++bc)
+        for (int be = 0; be <= 1; ++be) {
+          IndexType q = lo;
+          q[c] += bc;
+          q[e] += be;
+          const std::size_t j = macNode(q);
+          if (j == noNode)
+            continue;
+          sum += nitrideIntrinsicOf(j)[tensorIndex(c, e)];
+          ++cnt;
+        }
+      macCornerIntrinsic_[k] = cnt ? sum / static_cast<T>(cnt) : T(0);
+    }
+  }
+
   T macCornerDecay(std::size_t k) const {
     const T tau0 = effectiveStressRelaxationTime();
     if (tau0 <= std::numeric_limits<T>::epsilon())
@@ -2184,6 +2491,8 @@ public:
       macCornerMem_[k] =
           (macCornerOxide_[k] ? decay : nitrideDecayFor(macCornerEtaN_[k])) *
           macCornerStartV_[k] / etaRef;
+      if (intrinsicNitride()) // the built-in film stress, held
+        macCornerMem_[k] += macCornerIntrinsicOf(k) / etaRef;
     }
   }
 
@@ -3050,6 +3359,8 @@ public:
               ? macEval(macShearStress(c, e, macCorners_[k].second, etaRef)) *
                     etaRef
               : (macCornerMod_[k] * cornerRate[k] + macCornerMem_[k]) * etaRef;
+      if (intrinsicNitride()) // the carried history leaves the built-in out
+        macCornerEndV_[k] -= macCornerIntrinsicOf(k);
     }
 #pragma omp parallel for schedule(dynamic, 64)
     for (std::size_t i = 0; i < n; ++i) {
@@ -3099,6 +3410,16 @@ public:
             if (c != e)
               end[tensorIndex(c, e)] = shear[tensorIndex(c, e)];
         node.stressTensor = end;
+        if (intrinsicNitride()) { // physical: history plus the built-in stress
+          const auto &held = nitrideIntrinsicOf(i);
+          for (unsigned k = 0; k < 9; ++k)
+            node.stressTensor[k] += held[k];
+          auto dev = node.stressTensor;
+          const T mean = (dev[0] + dev[4] + dev[8]) / T(3);
+          for (unsigned d = 0; d < 3; ++d)
+            dev[tensorIndex(d, d)] -= mean;
+          node.vonMisesStress = vonMisesFromDeviatoric(dev);
+        }
         continue;
       }
       const T decay = nodeDecay(i);
@@ -3147,9 +3468,11 @@ public:
         if (nodes[i].nitride)
           nitrideStartNode_[i] = nitrideStressStartAt(nodes[i].index);
     }
+    computeNitrideIntrinsic();
     if (nitrideStressEnd_.size() != nodes.size())
       nitrideStressEnd_.assign(nodes.size(), std::array<T, 9>{});
     macLoadCornerStart();
+    macLoadCornerIntrinsic();
     // A re-solve on the same node set (the next coupling iteration, a CFL
     // re-solve) starts from the last converged viscosities: the forcing
     // changes little, so the viscosity iteration needs a few steps instead
@@ -3957,6 +4280,21 @@ public:
     if (maskInterface == nullptr)
       return false;
     return maskSign * valueAt(maskIt, index) >= 0.;
+  }
+
+  // An oxide node on one side and a nitride node on the opposite side along
+  // some axis (see buildNodes).
+  bool betweenOxideAndNitride(const IndexType &index) const {
+    for (unsigned d = 0; d < D; ++d) {
+      IndexType lower = index, upper = index;
+      --lower[d];
+      ++upper[d];
+      const std::size_t a = lookupNode(lower);
+      const std::size_t b = lookupNode(upper);
+      if (a != noNode && b != noNode && nodes[a].nitride != nodes[b].nitride)
+        return true;
+    }
+    return false;
   }
 
   T valueAtMask(ConstSparseIterator &maskIt, const IndexType &index) const {
