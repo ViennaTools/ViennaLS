@@ -1017,34 +1017,10 @@ public:
         material != deformationParameters.material)
       return {0., 0., 0.};
 
-    auto velocity = getVelocity(coordinate);
-    T norm2 = 0.;
-    for (unsigned d = 0; d < D; ++d)
-      norm2 += velocity[d] * velocity[d];
-    bool resolved = norm2 > std::numeric_limits<T>::epsilon();
-
-    // Gas-side advection queries land on grid points with no solver node at
-    // any interpolation corner, so the D-linear lookup above comes back
-    // empty.  Extend the solved velocity from the nearest oxide node instead
-    // of dropping to the expansion-speed heuristic: that heuristic evaluates
-    // the reaction speed from the LOCAL concentration, which at the oxide TOP
-    // is ~C_eq — overestimating the true interface speed by C_eq/C_si.  Fed
-    // into the upwind stencil, that inflated gas-side value advects the free
-    // surface faster than the flow field and fabricates oxide volume — the
-    // error grows with thickness as C_si drops (measured: expansion 2.35 at
-    // 10 nm, 2.68 at 100 nm, target 2.27).
-    if (!resolved) {
-      IndexType index;
-      for (unsigned d = 0; d < D; ++d)
-        index[d] = std::llround(coordinate[d] / gridDelta);
-      resolved = nearbyMeanVelocity(
-          index, [](std::size_t) { return true; }, velocity);
-    }
-
-    const auto result =
-        resolved ? velocity : unresolvedAmbientVelocity(coordinate);
-
-    return result;
+    Vec3D<T> velocity{T(0), T(0), T(0)};
+    return solvedVelocity(coordinate, velocity)
+               ? velocity
+               : unresolvedAmbientVelocity(coordinate);
   }
 
   T getScalarVelocity(const Vec3D<T> &coordinate, int material,
@@ -1159,6 +1135,34 @@ public:
     return {0., 0., 0.};
   }
 
+  /// The solved velocity at a point as getVectorVelocity takes it: the
+  /// D-linear lookup, else the mean of the nearest nodes within 4 cells.
+  /// False if neither finds a node; the advection then takes the
+  /// unresolved-ambient estimate.
+  bool solvedVelocity(const Vec3D<T> &coordinate, Vec3D<T> &velocity) const {
+    velocity = getVelocity(coordinate);
+    T norm2 = 0.;
+    for (unsigned d = 0; d < D; ++d)
+      norm2 += velocity[d] * velocity[d];
+    if (norm2 > std::numeric_limits<T>::epsilon())
+      return true;
+    // Gas-side advection queries land on grid points with no solver node at
+    // any interpolation corner, so the D-linear lookup above comes back
+    // empty.  Extend the solved velocity from the nearest oxide node instead
+    // of dropping to the expansion-speed heuristic: that heuristic evaluates
+    // the reaction speed from the LOCAL concentration, which at the oxide TOP
+    // is ~C_eq — overestimating the true interface speed by C_eq/C_si.  Fed
+    // into the upwind stencil, that inflated gas-side value advects the free
+    // surface faster than the flow field and fabricates oxide volume — the
+    // error grows with thickness as C_si drops (measured: expansion 2.35 at
+    // 10 nm, 2.68 at 100 nm, target 2.27).
+    IndexType index;
+    for (unsigned d = 0; d < D; ++d)
+      index[d] = std::llround(coordinate[d] / gridDelta);
+    return nearbyMeanVelocity(
+        index, [](std::size_t) { return true; }, velocity);
+  }
+
   // Mean velocity of the nearest nodes passing accept(j) (findNearbyNodes);
   // false if there is none within 4 cells.
   template <class Accept>
@@ -1189,6 +1193,18 @@ public:
   Vec3D<T> getMaterialVelocity(const Vec3D<T> &coordinate, bool nitride) {
     if (!solved)
       apply();
+    Vec3D<T> result{T(0), T(0), T(0)};
+    if (solvedMaterialVelocity(coordinate, nitride, result))
+      return result;
+    return nitride ? Vec3D<T>{T(0), T(0), T(0)}
+                   : unresolvedAmbientVelocity(coordinate);
+  }
+
+  /// The solved velocity of one material at a point as getMaterialVelocity
+  /// takes it; false if neither the D-linear lookup nor the nearest-node
+  /// mean finds a node of that material.
+  bool solvedMaterialVelocity(const Vec3D<T> &coordinate, bool nitride,
+                              Vec3D<T> &result) const {
     using IdxScalar = std::decay_t<decltype(std::declval<IndexType>()[0])>;
     IndexType lo;
     T frac[D];
@@ -1198,7 +1214,7 @@ public:
       lo[d] = static_cast<IdxScalar>(cFloor);
       frac[d] = c - cFloor;
     }
-    Vec3D<T> result{T(0), T(0), T(0)};
+    result = Vec3D<T>{T(0), T(0), T(0)};
     T totalWeight = T(0);
     for (int corner = 0; corner < (1 << D); ++corner) {
       IndexType idx = lo;
@@ -1223,17 +1239,14 @@ public:
     if (totalWeight >= T(1e-14)) {
       for (unsigned d = 0; d < D; ++d)
         result[d] /= totalWeight;
-      return result;
+      return true;
     }
     IndexType index;
     for (unsigned d = 0; d < D; ++d)
       index[d] = std::llround(coordinate[d] / gridDelta);
-    if (nearbyMeanVelocity(
-            index, [&](std::size_t j) { return nodes[j].nitride == nitride; },
-            result))
-      return result;
-    return nitride ? Vec3D<T>{T(0), T(0), T(0)}
-                   : unresolvedAmbientVelocity(coordinate);
+    return nearbyMeanVelocity(
+        index, [&](std::size_t j) { return nodes[j].nitride == nitride; },
+        result);
   }
 
   T getPressure(const Vec3D<T> &coordinate) const {
@@ -1566,10 +1579,15 @@ public:
   //    stress (extrapolating to zero strips it from the top cell row of every
   //    sloped surface).  A corner with two or more gas points lies on the
   //    surface and carries the traction-free shear (P sigma P)_ce of its
-  //    solid points, plus a 1e-3 residual modulus that keeps a one-cell
+  //    solid points, plus a 1e-6 residual modulus that keeps a one-cell
   //    feature (a bump of the mask level set) attached; a gas face in its
-  //    stencil takes its partner's value.  Full shear at corners with one gas
-  //    point (steps of the surface), whose stencils need no gas faces.
+  //    stencil takes its partner's value.  That copy drops one of the two
+  //    velocity derivatives of the corner's shear rate, so a rigid rotation
+  //    of the surface reads as shear and the residual modulus holds it back.
+  //    At 1e-6 a free nitride arm bends within 0.03 % of the beam solution
+  //    at every grid spacing (OxidationNitrideBending).  Full shear at
+  //    corners with one gas point (steps of the surface), whose stencils
+  //    need no gas faces.
   //  - Oxide / nitride: one velocity field; the corner modulus is the
   //    harmonic mean over the corner's solid points.
   //  - Domain boundary (reflective level-set boundary through the outermost
@@ -2484,7 +2502,7 @@ public:
         }
       macCornerMod_[k] = cnt ? static_cast<T>(cnt) / inv / etaRef : T(0);
       if (macCornerGas_[k]) { // on the surface: residual modulus, no memory
-        macCornerMod_[k] *= T(1e-3);
+        macCornerMod_[k] *= T(1e-6);
         macCornerMem_[k] = T(0);
         continue;
       }
@@ -3904,24 +3922,31 @@ public:
     return detail::vecScaled(normal, localExpansionSpeed(coordinate));
   }
 
+  // The largest unresolved-ambient estimate where the advection applies it:
+  // at the ambient points it moves (|phi| <= 0.5 grid units, the
+  // integration cutoff of Advect) that have no solved velocity (as
+  // getVectorVelocity, or getMaterialVelocity for the oxide in monolithic
+  // mode).  Everywhere else the advection applies solved velocities, which
+  // the node velocities in maxVelocity_ bound.  The estimate is the
+  // expansion speed at zero oxide thickness, so counted at every band point
+  // it would hold the CFL step at that speed however thick the oxide grows.
   Vec3D<T> estimateMaxUnresolvedAmbientVelocity() const {
     Vec3D<T> maxVelocity{0., 0., 0.};
     if (ambientInterface == nullptr || diffusionField == nullptr)
       return maxVelocity;
 
-    // Every defined point of the ambient interface, in parallel as in
-    // cacheBoundaryValues (each query uses its own iterators; the max does
-    // not depend on the order).  Far from the Si front a query searches
-    // ~10^3 nodes: on one thread this walk took 1/4 of a 3-D LOCOS run.
+    // In parallel as in cacheBoundaryValues (each query uses its own
+    // iterators; the max does not depend on the order).
     std::vector<IndexType> points;
     for (ConstSparseIterator ambientIt(ambientInterface->getDomain());
          !ambientIt.isFinished(); ++ambientIt)
-      if (ambientIt.isDefined())
+      if (ambientIt.isDefined() && std::abs(ambientIt.getValue()) <= T(0.5))
         points.push_back(ambientIt.getStartIndices());
     if (points.empty())
       return maxVelocity;
     diffusionField->getScalarVelocity({T(0), T(0), T(0)}, 0,  // a pending
                                       {T(0), T(0), T(0)}, 0); // solve runs here
+    const bool oxideOnly = monolithicNitride();
 #pragma omp parallel
     {
       Vec3D<T> local{0., 0., 0.};
@@ -3931,6 +3956,10 @@ public:
         for (unsigned d = 0; d < D; ++d)
           coordinate[d] = points[k][d] * gridDelta;
 
+        Vec3D<T> applied{T(0), T(0), T(0)};
+        if (oxideOnly ? solvedMaterialVelocity(coordinate, false, applied)
+                      : solvedVelocity(coordinate, applied))
+          continue;
         const auto velocity = unresolvedAmbientVelocity(coordinate);
         for (unsigned d = 0; d < D; ++d)
           local[d] = std::max(local[d], std::abs(velocity[d]));

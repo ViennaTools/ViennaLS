@@ -120,6 +120,14 @@ inline void bindOxidationSharedTypes(py::module &module) {
                      &OxidationParameters::referencePressure)
       .def_readwrite("diffusionActivationVolume",
                      &OxidationParameters::diffusionActivationVolume)
+      .def_readwrite("diffusionCompressionOnly",
+                     &OxidationParameters::diffusionCompressionOnly)
+      .def_readwrite("thinRegimeRatio1", &OxidationParameters::thinRegimeRatio1)
+      .def_readwrite("thinRegimeLength1",
+                     &OxidationParameters::thinRegimeLength1)
+      .def_readwrite("thinRegimeRatio2", &OxidationParameters::thinRegimeRatio2)
+      .def_readwrite("thinRegimeLength2",
+                     &OxidationParameters::thinRegimeLength2)
       .def_readwrite("reactionRateRatio111",
                      &OxidationParameters::reactionRateRatio111)
       .def_readwrite("crystalAxis", &OxidationParameters::crystalAxis)
