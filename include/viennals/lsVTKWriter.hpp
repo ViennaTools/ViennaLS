@@ -1,9 +1,18 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <lsFileFormats.hpp>
 #include <lsMesh.hpp>
@@ -23,7 +32,12 @@
 
 #include <vtkUnstructuredGrid.h>
 #include <vtkXMLUnstructuredGridWriter.h>
+#include <vtkZLibDataCompressor.h>
 #endif // VIENNALS_USE_VTK
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace viennals {
 
@@ -270,6 +284,22 @@ private:
     pwriter->Write();
   }
 
+  /// Writes the file the vtkXMLUnstructuredGridWriter of VTK 9.1 writes, byte
+  /// for byte, with the same arrays in the same order and with the same
+  /// attributes (Float32 data and points, Int64 connectivity with the legacy
+  /// end offsets of format version 0.1, UInt8 cell types, the value ranges of
+  /// the data arrays). Every appended array is zlib-compressed at zlib's
+  /// default level in blocks of 32768 bytes and base64 encoded. The arrays are
+  /// filled, their blocks compressed and the base64 encoded on all threads,
+  /// where VTK compresses block after block on one thread. The files keep the
+  /// base64 encoding of VTK, since meshio 5.3.5 reads raw appended data, a
+  /// quarter smaller, far more slowly.
+  ///
+  /// No array is copied whole. A thread fills one block of an array straight
+  /// from the mesh and compresses it, and only the compressed blocks are kept
+  /// until the file is written, so besides the mesh the writer holds the
+  /// compressed file. VTK's writer holds a copy of the whole mesh in a grid of
+  /// its own.
   void writeVTU(std::string filename) const {
     if (mesh == nullptr) {
       Logger::getInstance()
@@ -281,117 +311,417 @@ private:
     if (filename.find(".vtu") != filename.size() - 4)
       filename += ".vtu";
 
-    vtkSmartPointer<vtkUnstructuredGrid> uGrid =
-        vtkSmartPointer<vtkUnstructuredGrid>::New();
-
-    // Points
-    vtkSmartPointer<vtkPoints> points = vtkSmartPointer<vtkPoints>::New();
-    for (auto it = mesh->getNodes().begin(); it != mesh->getNodes().end();
-         ++it) {
-      points->InsertNextPoint((*it)[0], (*it)[1], (*it)[2]);
+    constexpr size_t kBlock = 32768;
+#ifdef _OPENMP
+    const int nThreads = std::max(1, omp_get_max_threads());
+#else
+    const int nThreads = 1;
+#endif
+    // per thread, made before any parallel region: a compressor, one block
+    // of an array (8-byte words, aligned for every element type) and the
+    // block compressed
+    std::vector<vtkSmartPointer<vtkZLibDataCompressor>> zlib(nThreads);
+    std::vector<std::vector<std::uint64_t>> rawBlock(nThreads);
+    std::vector<std::vector<unsigned char>> packed(nThreads);
+    for (int t = 0; t < nThreads; ++t) {
+      zlib[t] = vtkSmartPointer<vtkZLibDataCompressor>::New();
+      zlib[t]->SetCompressionLevel(6); // zlib's default, which VTK writes
+      rawBlock[t].resize(kBlock / sizeof(std::uint64_t));
+      packed[t].resize(zlib[t]->GetMaximumCompressionSpace(kBlock));
     }
-    uGrid->SetPoints(points);
+    auto threadNum = []() {
+#ifdef _OPENMP
+      return omp_get_thread_num();
+#else
+      return 0;
+#endif
+    };
 
-    // Now set all cells
-    vtkSmartPointer<vtkCellArray> cells = vtkSmartPointer<vtkCellArray>::New();
-    std::vector<int> cellTypes;
-    cellTypes.reserve(mesh->vertices.size() + mesh->lines.size() +
-                      mesh->triangles.size() + mesh->tetras.size() +
-                      mesh->hexas.size());
+    struct Array {
+      std::string section; ///< FieldData, PointData, CellData, Points, Cells
+      std::string name, type;
+      int components = 1;
+      size_t tuples = 0;
+      size_t bytes = 0;    ///< uncompressed
+      bool ranged = false; ///< RangeMin and RangeMax written (data arrays)
+      double lo = 0, hi = 0;
+      std::vector<std::vector<unsigned char>> blocks; ///< compressed
+    };
+    std::vector<Array> arrays;
+    bool failed = false;
 
-    // Vertices
-    if (mesh->vertices.size() > 0) {
-      for (auto it = mesh->vertices.begin(); it != mesh->vertices.end(); ++it) {
-        cells->InsertNextCell(1);
-        cells->InsertCellPoint((*it)[0]);
-        cellTypes.push_back(1); // vtk Vertex
+    // an array of `count` elements of the type of `tag`, compressed block by
+    // block on all threads; fill(e0, e1, out) writes its elements e0 to
+    // e1 - 1, so no thread holds more of the array than one block. A block is
+    // 32768 bytes, a whole number of elements of every type.
+    auto pack = [&](Array &a, size_t count, auto tag, const auto &fill) {
+      using E = decltype(tag);
+      constexpr size_t per = kBlock / sizeof(E);
+      a.bytes = count * sizeof(E);
+      const size_t nb = (count + per - 1) / per;
+      a.blocks.assign(nb, {});
+      bool bad = false;
+#pragma omp parallel for schedule(dynamic, 4) reduction(|| : bad)
+      for (long long b = 0; b < static_cast<long long>(nb); ++b) {
+        const int t = threadNum();
+        const size_t e0 = static_cast<size_t>(b) * per;
+        const size_t e1 = std::min(count, e0 + per);
+        E *out = reinterpret_cast<E *>(rawBlock[t].data());
+        fill(e0, e1, out);
+        auto &buf = packed[t];
+        const size_t c = zlib[t]->Compress(
+            reinterpret_cast<const unsigned char *>(out), (e1 - e0) * sizeof(E),
+            buf.data(), buf.size());
+        if (c == 0)
+          bad = true;
+        a.blocks[b].assign(buf.begin(), buf.begin() + c);
       }
-    }
+      failed = failed || bad;
+    };
 
-    // Lines
-    if (mesh->lines.size() > 0) {
-      for (auto it = mesh->lines.begin(); it != mesh->lines.end(); ++it) {
-        cells->InsertNextCell(2);
-        for (unsigned i = 0; i < 2; ++i) {
-          cells->InsertCellPoint((*it)[i]);
+    // a Float32 array, with its range as VTK computes it: over the values,
+    // or over the lengths of the tuples for several components, without NaN
+    auto floats = [&](const std::string &section, const std::string &name,
+                      int components, size_t tuples, const auto &value) {
+      Array a;
+      a.section = section;
+      a.name = name;
+      a.type = "Float32";
+      a.components = components;
+      a.tuples = tuples;
+      a.ranged = true;
+      double lo = std::numeric_limits<double>::infinity();
+      double hi = -std::numeric_limits<double>::infinity();
+#pragma omp parallel for schedule(static) reduction(min : lo) reduction(max : hi)
+      for (long long j = 0; j < static_cast<long long>(tuples); ++j) {
+        double r = 0;
+        if (components == 1) {
+          r = static_cast<float>(value(j, 0));
+        } else {
+          for (int c = 0; c < components; ++c) {
+            const double v = static_cast<float>(value(j, c));
+            r += v * v;
+          }
+          r = std::sqrt(r);
         }
-        cellTypes.push_back(3); // vtk Line
+        if (std::isnan(r))
+          continue;
+        lo = std::min(lo, r);
+        hi = std::max(hi, r);
       }
+      if (lo > hi) { // no value: the range VTK writes then
+        lo = 1.0e+299;
+        hi = -1.0e+299;
+      }
+      a.lo = lo;
+      a.hi = hi;
+      pack(a, tuples * static_cast<size_t>(components), float{},
+           [&](size_t e0, size_t e1, float *out) {
+             size_t j = e0 / static_cast<size_t>(components);
+             int c = static_cast<int>(e0 % static_cast<size_t>(components));
+             for (size_t e = e0; e < e1; ++e) {
+               *out++ = static_cast<float>(value(j, c));
+               if (++c == components) {
+                 c = 0;
+                 ++j;
+               }
+             }
+           });
+      arrays.push_back(std::move(a));
+    };
+    auto addData = [&](const std::string &section, const auto &inData) {
+      for (unsigned i = 0; i < inData.getScalarDataSize(); ++i) {
+        const auto &v = *inData.getScalarData(i);
+        floats(section, inData.getScalarDataLabel(i), 1, v.size(),
+               [&](long long j, int) { return v[j]; });
+      }
+      for (unsigned i = 0; i < inData.getVectorDataSize(); ++i) {
+        const auto &v = *inData.getVectorData(i);
+        floats(section, inData.getVectorDataLabel(i), 3, v.size(),
+               [&](long long j, int c) { return v[j][c]; });
+      }
+    };
+
+    // ---- the arrays in the order they appear in the file
+    for (const auto &meta : metaData) {
+      if (meta.second.empty())
+        continue; // skip empty metadata
+      const auto &v = meta.second;
+      floats("FieldData", meta.first, 1, v.size(),
+             [&](long long j, int) { return v[j]; });
+    }
+    addData("PointData", mesh->pointData);
+    addData("CellData", mesh->cellData);
+    const auto &nodes = mesh->getNodes();
+    floats("Points", "Points", 3, nodes.size(),
+           [&](long long j, int c) { return nodes[j][c]; });
+
+    // cells: vertices, lines, triangles, tetras, hexas, in that order
+    const size_t counts[5] = {mesh->vertices.size(), mesh->lines.size(),
+                              mesh->triangles.size(), mesh->tetras.size(),
+                              mesh->hexas.size()};
+    const int width[5] = {1, 2, 3, 4, 8};
+    const unsigned char vtkType[5] = {1, 3, 5, 10, 12};
+    size_t numCells = 0, numConn = 0;
+    size_t firstCell[5], firstConn[5];
+    for (int k = 0; k < 5; ++k) {
+      firstCell[k] = numCells;
+      firstConn[k] = numConn;
+      numCells += counts[k];
+      numConn += counts[k] * width[k];
+    }
+    auto cellArray = [&](const char *name, const char *type, size_t tuples) {
+      Array a;
+      a.section = "Cells";
+      a.name = name;
+      a.type = type;
+      a.tuples = tuples;
+      return a;
+    };
+    // the category of element e of arrays that run through the categories in
+    // order, category k from first[k] on: the last k starting at or before
+    // e, which is never an empty category
+    auto category = [](const size_t *first, size_t e) {
+      int k = 4;
+      while (k > 0 && e < first[k])
+        --k;
+      return k;
+    };
+    auto vertex = [&](int k, size_t j, int v) -> std::int64_t {
+      switch (k) {
+      case 0:
+        return mesh->vertices[j][v];
+      case 1:
+        return mesh->lines[j][v];
+      case 2:
+        return mesh->triangles[j][v];
+      case 3:
+        return mesh->tetras[j][v];
+      default:
+        return mesh->hexas[j][v];
+      }
+    };
+    {
+      Array a = cellArray("connectivity", "Int64", numConn);
+      pack(a, numConn, std::int64_t{},
+           [&](size_t e0, size_t e1, std::int64_t *out) {
+             int k = category(firstConn, e0);
+             size_t j = (e0 - firstConn[k]) / width[k];
+             int v = static_cast<int>((e0 - firstConn[k]) % width[k]);
+             for (size_t e = e0; e < e1; ++e) {
+               *out++ = vertex(k, j, v);
+               if (++v == width[k]) {
+                 v = 0;
+                 if (++j == counts[k]) {
+                   j = 0;
+                   do
+                     ++k;
+                   while (k < 5 && counts[k] == 0);
+                 }
+               }
+             }
+           });
+      arrays.push_back(std::move(a));
+    }
+    {
+      // the legacy offsets: where each cell's connectivity ends
+      Array a = cellArray("offsets", "Int64", numCells);
+      pack(a, numCells, std::int64_t{},
+           [&](size_t e0, size_t e1, std::int64_t *out) {
+             for (size_t e = e0; e < e1; ++e) {
+               const int k = category(firstCell, e);
+               *out++ = static_cast<std::int64_t>(
+                   firstConn[k] + (e - firstCell[k] + 1) * width[k]);
+             }
+           });
+      arrays.push_back(std::move(a));
+    }
+    {
+      Array a = cellArray("types", "UInt8", numCells);
+      pack(a, numCells, std::uint8_t{},
+           [&](size_t e0, size_t e1, std::uint8_t *out) {
+             for (size_t e = e0; e < e1; ++e)
+               *out++ = vtkType[category(firstCell, e)];
+           });
+      arrays.push_back(std::move(a));
+    }
+    if (failed) {
+      Logger::getInstance()
+          .addError("VTKWriter: compressing " + filename + " failed.")
+          .print();
+      return;
     }
 
-    // Triangles
-    if (mesh->triangles.size() > 0) {
-      for (auto it = mesh->triangles.begin(); it != mesh->triangles.end();
-           ++it) {
-        cells->InsertNextCell(3);
-        for (unsigned i = 0; i < 3; ++i) {
-          cells->InsertCellPoint((*it)[i]);
-        }
-        cellTypes.push_back(5); // vtk Triangle
+    // ---- the block headers, in UInt32 words as VTK writes them, and each
+    // array's offset in the appended data: the characters of the base64 text
+    // before it
+    auto b64Length = [](size_t n) { return (n + 2) / 3 * 4; };
+    std::vector<std::vector<unsigned char>> headers(arrays.size());
+    std::vector<size_t> offset(arrays.size(), 0);
+    size_t running = 0;
+    for (size_t i = 0; i < arrays.size(); ++i) {
+      const auto &a = arrays[i];
+      std::vector<std::uint32_t> h{static_cast<std::uint32_t>(a.blocks.size()),
+                                   static_cast<std::uint32_t>(kBlock),
+                                   static_cast<std::uint32_t>(a.bytes % kBlock)};
+      size_t data = 0;
+      for (const auto &b : a.blocks) {
+        h.push_back(static_cast<std::uint32_t>(b.size()));
+        data += b.size();
       }
+      headers[i].resize(h.size() * sizeof(std::uint32_t));
+      std::memcpy(headers[i].data(), h.data(), headers[i].size());
+      offset[i] = running;
+      running += b64Length(headers[i].size()) + b64Length(data);
     }
 
-    // Tetras
-    if (mesh->tetras.size() > 0) {
-      for (auto it = mesh->tetras.begin(); it != mesh->tetras.end(); ++it) {
-        cells->InsertNextCell(4);
-        for (unsigned i = 0; i < 4; ++i) {
-          cells->InsertCellPoint((*it)[i]);
-        }
-        cellTypes.push_back(10); // vtk Tetra
+    // ---- the XML, byte for byte as VTK writes it: an attribute whose value
+    // VTK fills in after the data keeps the 20 characters VTK reserves for it
+    auto escaped = [](const std::string &t) {
+      std::string o;
+      for (const char ch : t) {
+        if (ch == '&')
+          o += "&amp;";
+        else if (ch == '<')
+          o += "&lt;";
+        else if (ch == '>')
+          o += "&gt;";
+        else if (ch == '"')
+          o += "&quot;";
+        else
+          o += ch;
       }
-    }
+      return o;
+    };
+    auto reserved = [](const std::string &name, const std::string &value) {
+      std::string s = " " + name + "=\"" + value + "\"";
+      if (value.size() < 20)
+        s.append(20 - value.size(), ' ');
+      return s;
+    };
+    auto number = [](double v) { // the digits of VTK's ranges
+      std::ostringstream o;
+      o.imbue(std::locale::classic());
+      o << std::setprecision(11) << v;
+      return o.str();
+    };
+    const std::uint16_t one = 1;
+    const bool little = *reinterpret_cast<const unsigned char *>(&one) == 1;
+    std::string xml = "<?xml version=\"1.0\"?>\n"
+                      "<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" "
+                      "byte_order=\"";
+    xml += little ? "LittleEndian" : "BigEndian";
+    xml += "\" header_type=\"UInt32\" compressor=\"vtkZLibDataCompressor\">\n"
+           "  <UnstructuredGrid>\n";
+    auto dataArray = [&](size_t i, const std::string &indent) {
+      const auto &a = arrays[i];
+      xml += indent + "<DataArray type=\"" + a.type + "\" Name=\"" +
+             escaped(a.name) + "\"";
+      if (a.components != 1)
+        xml += " NumberOfComponents=\"" + std::to_string(a.components) + "\"";
+      if (a.section == "FieldData")
+        xml += " NumberOfTuples=\"" + std::to_string(a.tuples) + "\"";
+      xml += " format=\"appended\"";
+      xml += reserved("RangeMin", a.ranged ? number(a.lo) : "");
+      xml += reserved("RangeMax", a.ranged ? number(a.hi) : "");
+      xml += reserved("offset", std::to_string(offset[i]));
+      xml += "/>\n";
+    };
+    auto section = [&](const std::string &name, const std::string &indent,
+                       bool alwaysOpen) {
+      bool any = false;
+      for (const auto &a : arrays)
+        any = any || a.section == name;
+      if (!any && !alwaysOpen)
+        return;
+      xml += indent + "<" + name + ">\n";
+      for (size_t i = 0; i < arrays.size(); ++i)
+        if (arrays[i].section == name)
+          dataArray(i, indent + "  ");
+      xml += indent + "</" + name + ">\n";
+    };
+    section("FieldData", "    ", false);
+    xml += "    <Piece" + reserved("NumberOfPoints", std::to_string(nodes.size())) +
+           reserved("NumberOfCells", std::to_string(numCells)) + ">\n";
+    section("PointData", "      ", true);
+    section("CellData", "      ", true);
+    section("Points", "      ", true);
+    section("Cells", "      ", true);
+    xml += "    </Piece>\n"
+           "  </UnstructuredGrid>\n"
+           "  <AppendedData encoding=\"base64\">\n   _";
 
-    // Hexas
-    if (mesh->hexas.size() > 0) {
-      for (auto it = mesh->hexas.begin(); it != mesh->hexas.end(); ++it) {
-        cells->InsertNextCell(8);
-        for (unsigned i = 0; i < 8; ++i) {
-          cells->InsertCellPoint((*it)[i]);
-        }
-        cellTypes.push_back(12); // vtk Hexahedron
+    std::ofstream file(filename, std::ios::binary);
+    if (!file) {
+      Logger::getInstance()
+          .addError("VTKWriter: cannot open " + filename + " for writing.")
+          .print();
+      return;
+    }
+    file.write(xml.data(), static_cast<std::streamsize>(xml.size()));
+
+    // ---- the appended data: per array the base64 of its header, then the
+    // base64 of its compressed blocks as one stream, each padded with '=' as
+    // VTK pads them. A stream is encoded in chunks of whole byte triplets, on
+    // all threads.
+    static const char kB64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    constexpr size_t kChunk = size_t(3) << 20; // bytes per chunk, 3 MiB
+    std::vector<unsigned char> pending;        // bytes not yet encoded
+    std::vector<char> text;
+    pending.reserve(kChunk);
+    text.resize(kChunk / 3 * 4 + 4);
+    auto flush = [&](bool last) {
+      const size_t whole = pending.size() / 3 * 3;
+      const long long triplets = static_cast<long long>(whole / 3);
+#pragma omp parallel for schedule(static) if (triplets > 65536)
+      for (long long k = 0; k < triplets; ++k) {
+        const unsigned char *s = pending.data() + 3 * k;
+        char *d = text.data() + 4 * k;
+        d[0] = kB64[s[0] >> 2];
+        d[1] = kB64[((s[0] & 3) << 4) | (s[1] >> 4)];
+        d[2] = kB64[((s[1] & 15) << 2) | (s[2] >> 6)];
+        d[3] = kB64[s[2] & 63];
       }
+      size_t length = whole / 3 * 4;
+      const size_t rest = pending.size() - whole;
+      if (last && rest > 0) {
+        const unsigned char s0 = pending[whole];
+        const unsigned char s1 = rest > 1 ? pending[whole + 1] : 0;
+        text[length++] = kB64[s0 >> 2];
+        text[length++] = kB64[((s0 & 3) << 4) | (s1 >> 4)];
+        text[length++] = rest > 1 ? kB64[(s1 & 15) << 2] : '=';
+        text[length++] = '=';
+        pending.clear();
+      } else {
+        pending.erase(pending.begin(), pending.begin() + whole);
+      }
+      file.write(text.data(), static_cast<std::streamsize>(length));
+    };
+    auto stream = [&](const std::vector<unsigned char> &bytes) {
+      size_t at = 0;
+      while (at < bytes.size()) {
+        const size_t take = std::min(bytes.size() - at, kChunk - pending.size());
+        pending.insert(pending.end(), bytes.begin() + at,
+                       bytes.begin() + at + take);
+        at += take;
+        if (pending.size() == kChunk)
+          flush(false);
+      }
+    };
+    for (size_t i = 0; i < arrays.size(); ++i) {
+      stream(headers[i]);
+      flush(true);
+      for (const auto &b : arrays[i].blocks)
+        stream(b);
+      flush(true);
     }
-
-    // set cells
-    uGrid->SetCells(&(cellTypes[0]), cells);
-
-    addDataFromMesh(mesh->pointData, uGrid->GetPointData());
-    addDataFromMesh(mesh->cellData, uGrid->GetCellData());
-    addMetaDataToVTK(uGrid);
-
-    // // now add pointData
-    // for (unsigned i = 0; i < mesh->cellData.getScalarDataSize(); ++i) {
-    //   vtkSmartPointer<vtkFloatArray> pointData =
-    //       vtkSmartPointer<vtkFloatArray>::New();
-    //   pointData->SetNumberOfComponents(1);
-    //   pointData->SetName(mesh->cellData.getScalarDataLabel(i).c_str());
-    //   auto scalars = *(mesh->cellData.getScalarData(i));
-    //   for (unsigned j = 0; j < scalars.size(); ++j) {
-    //     pointData->InsertNextValue(scalars[j]);
-    //   }
-    //   uGrid->GetCellData()->AddArray(pointData);
-    // }
-
-    // // now add vector data
-    // for (unsigned i = 0; i < mesh->cellData.getVectorDataSize(); ++i) {
-    //   vtkSmartPointer<vtkFloatArray> vectorData =
-    //       vtkSmartPointer<vtkFloatArray>::New();
-    //   vectorData->SetNumberOfComponents(3);
-    //   vectorData->SetName(mesh->cellData.getVectorDataLabel(i).c_str());
-    //   auto vectors = *(mesh->cellData.getVectorData(i));
-    //   for (unsigned j = 0; j < vectors.size(); ++j) {
-    //     vectorData->InsertNextTuple3(vectors[j][0], vectors[j][1],
-    //                                  vectors[j][2]);
-    //   }
-    //   uGrid->GetCellData()->AddArray(vectorData);
-    // }
-
-    vtkSmartPointer<vtkXMLUnstructuredGridWriter> owriter =
-        vtkSmartPointer<vtkXMLUnstructuredGridWriter>::New();
-    owriter->SetFileName(filename.c_str());
-    owriter->SetInputData(uGrid);
-    owriter->Write();
+    const std::string tail = "\n  </AppendedData>\n</VTKFile>\n";
+    file.write(tail.data(), static_cast<std::streamsize>(tail.size()));
+    if (!file)
+      Logger::getInstance()
+          .addError("VTKWriter: writing " + filename + " failed.")
+          .print();
   }
 
 #endif // VIENNALS_USE_VTK
