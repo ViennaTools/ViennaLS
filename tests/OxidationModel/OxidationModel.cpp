@@ -59,12 +59,14 @@ int main() {
   parameters.tolerance = 1e-10;
   parameters.maxGridPoints = 100000;
 
+  // Wet oxidation at 1000 °C on (100) (Deal 1978): B/2 = 0.1577 µm²/hr,
+  // B/A = 0.7444 µm/hr; oxide viscosity 1.1e10 Pa·hr.
   const auto wetPreset = ls::OxidationPresets::wet1000CDealGrove100();
-  VC_TEST_ASSERT(std::abs(wetPreset.diffusionCoefficient - 0.157) < 1e-12)
-  VC_TEST_ASSERT(std::abs(wetPreset.reactionRate - 0.74) < 1e-12)
+  VC_TEST_ASSERT(std::abs(wetPreset.diffusionCoefficient - 0.1577) < 1e-4)
+  VC_TEST_ASSERT(std::abs(wetPreset.reactionRate - 0.7444) < 1e-4)
   VC_TEST_ASSERT(wetPreset.reactionActivationVolume > 0.)
   const auto oxidePreset = ls::OxidationPresets::oxideMechanics1000C(0.25);
-  VC_TEST_ASSERT(oxidePreset.viscosity > 0.)
+  VC_TEST_ASSERT(std::abs(oxidePreset.viscosity / 1.1e10 - 1.) < 1e-12)
   VC_TEST_ASSERT(std::abs(oxidePreset.stressTimeStep - 0.25) < 1e-12)
   const auto maskPreset = ls::OxidationPresets::siliconNitrideMask1000C();
   VC_TEST_ASSERT(maskPreset.youngModulus > 0.)

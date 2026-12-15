@@ -128,6 +128,8 @@ inline void bindOxidationSharedTypes(py::module &module) {
       .def_readwrite("thinRegimeRatio2", &OxidationParameters::thinRegimeRatio2)
       .def_readwrite("thinRegimeLength2",
                      &OxidationParameters::thinRegimeLength2)
+      .def_readwrite("thinRegimeStepFraction",
+                     &OxidationParameters::thinRegimeStepFraction)
       .def_readwrite("reactionRateRatio111",
                      &OxidationParameters::reactionRateRatio111)
       .def_readwrite("crystalAxis", &OxidationParameters::crystalAxis)
@@ -143,10 +145,40 @@ inline void bindOxidationSharedTypes(py::module &module) {
       .def_readwrite("maxGridPoints", &OxidationParameters::maxGridPoints)
       .def_readwrite("material", &OxidationParameters::material);
 
-  py::class_<OxidationPresets>(module, "OxidationPresets", py::module_local())
+  py::class_<OxidationPresets> oxidationPresets(module, "OxidationPresets",
+                                                py::module_local());
+  py::enum_<OxidationPresets::Orientation>(oxidationPresets, "Orientation",
+                                           py::module_local())
+      .value("Si100", OxidationPresets::Orientation::Si100)
+      .value("Si110", OxidationPresets::Orientation::Si110)
+      .value("Si111", OxidationPresets::Orientation::Si111)
+      .value("PolySi", OxidationPresets::Orientation::PolySi);
+  py::class_<OxidationPresets::DealGroveRates>(
+      oxidationPresets, "DealGroveRates", py::module_local())
       .def(py::init<>())
+      .def_readwrite("B", &OxidationPresets::DealGroveRates::B)
+      .def_readwrite("BoA", &OxidationPresets::DealGroveRates::BoA);
+  oxidationPresets.def(py::init<>())
+      .def_static("dealGroveRates", &OxidationPresets::dealGroveRates,
+                  py::arg("temperatureCelsius"), py::arg("wet"),
+                  py::arg("orientation"), py::arg("pressure") = 1.)
+      .def_static("orientationRatio", &OxidationPresets::orientationRatio,
+                  py::arg("orientation"))
+      .def_static("dealGroveParameters",
+                  &OxidationPresets::dealGroveParameters, py::arg("rates"),
+                  py::arg("temperatureCelsius"))
       .def_static("wet1000CDealGrove100",
                   &OxidationPresets::wet1000CDealGrove100)
+      .def_static("kaoStressLaws", &OxidationPresets::kaoStressLaws,
+                  py::arg("params"), py::arg("wet"))
+      .def_static("massoudThinRegime", &OxidationPresets::massoudThinRegime,
+                  py::arg("params"), py::arg("temperatureCelsius"),
+                  py::arg("orientation"), py::arg("linearRate"))
+      .def_static("oxideViscosity", &OxidationPresets::oxideViscosity,
+                  py::arg("temperatureCelsius"), py::arg("wet"))
+      .def_static("oxideMechanics", &OxidationPresets::oxideMechanics,
+                  py::arg("temperatureCelsius"), py::arg("wet"),
+                  py::arg("timeStep"))
       .def_static("oxideMechanics1000C", &OxidationPresets::oxideMechanics1000C)
       .def_static("siliconNitrideMask1000C",
                   &OxidationPresets::siliconNitrideMask1000C)
@@ -168,6 +200,8 @@ inline void bindOxidationSharedTypes(py::module &module) {
                      &OxidationDeformationParameters::stressRelaxationTime)
       .def_readwrite("shearActivationVolume",
                      &OxidationDeformationParameters::shearActivationVolume)
+      .def_readwrite("frontZoneWidth",
+                     &OxidationDeformationParameters::frontZoneWidth)
       .def_readwrite("stressTimeStep",
                      &OxidationDeformationParameters::stressTimeStep)
       .def_readwrite("mechanicsIterations",
@@ -631,6 +665,10 @@ template <int D> void bindApi(py::module &module) {
            "advanced.")
       .def("getLastMaxVelocity", &Oxidation<T, D>::getLastMaxVelocity,
            "Maximum interface velocity (µm/hr) from the most recent CFL step.")
+      .def("getLastThinRegimeTimeLimit",
+           &Oxidation<T, D>::getLastThinRegimeTimeLimit,
+           "Thin-regime step limit (hr) from the most recent step; infinity "
+           "when the law or its limit is off.")
       .def("getDiffusionField", &Oxidation<T, D>::getDiffusionField)
       .def("getDeformationField", &Oxidation<T, D>::getDeformationField);
 

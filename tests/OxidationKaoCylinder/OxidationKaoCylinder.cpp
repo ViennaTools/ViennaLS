@@ -8,6 +8,9 @@
 // relaxation 0.1 hr in this 0.15 hr run) builds up its stress over the
 // relaxation time, since new oxide is born stress-free (V_D alone: 0.9 nm more
 // Si consumed). The elastic run had also hidden the third defect below.
+// Like the reference, the run has no conversion zone at the Si front
+// (frontZoneWidth 0; the default 1 nm zone consumes 0.7 nm more Si with V_k
+// alone and 0.8 nm more with V_D alone).
 //
 // Three defects made the 2-D cylinder miss these, at any grid spacing:
 // - the stress laws read the MAC stress of the first node layer at the Si
@@ -90,6 +93,7 @@ T siRadius(T Vk, T Vd) {
     ls::OxidationDeformationParameters p;
     p.viscosity = 3.0e9; // G = 0: purely viscous
     p.shearActivationVolume = 300e-30;
+    p.frontZoneWidth = 0.; // no conversion zone, like the reference
     p.stressTimeStep = requested;
     model->setDeformationParameters(p);
     const T actual = model->applyCFLLimited(requested, 0.499);

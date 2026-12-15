@@ -184,9 +184,9 @@ void testElasticLimit() {
 void testPreset() {
   // Senez Table II: poise -> Pa hr is / 10 / 3600
   const T points[4][3] = {{800., 6.0e16, 120.},
-                          {900., 3.1e16, 130.},
+                          {900., 3.0e16, 130.},
                           {1000., 5.0e15, 170.},
-                          {1100., 1.1e15, 350.}};
+                          {1100., 1.0e15, 350.}};
   for (const auto &p : points) {
     const auto m = ls::OxidationPresets::siliconNitrideMask(p[0]);
     VC_TEST_ASSERT(std::abs(m.viscosity / (p[1] / 36000.) - 1.) < 1e-12)
@@ -194,7 +194,7 @@ void testPreset() {
                    1e-12)
   }
   const auto mid = ls::OxidationPresets::siliconNitrideMask(950.);
-  VC_TEST_ASSERT(mid.viscosity < 3.1e16 / 36000. &&
+  VC_TEST_ASSERT(mid.viscosity < 3.0e16 / 36000. &&
                  mid.viscosity > 5.0e15 / 36000.)
 }
 

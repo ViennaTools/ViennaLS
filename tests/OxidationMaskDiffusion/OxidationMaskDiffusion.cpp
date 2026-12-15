@@ -159,6 +159,8 @@ int main() {
   viennacore::Logger::setLogLevel(viennacore::LogLevel::WARNING);
 
   auto params = ls::OxidationPresets::wet1000CDealGrove100();
+  params.diffusionCoefficient = 0.157; // µm²/hr, fixed test values near
+  params.reactionRate = 0.74;          // µm/hr, the wet 1000 °C rates
   params.velocitySign = -1.;
   params.reactionActivationVolume = 0.;
   params.diffusionActivationVolume = 0.;

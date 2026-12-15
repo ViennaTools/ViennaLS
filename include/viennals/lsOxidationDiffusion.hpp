@@ -102,6 +102,15 @@ struct OxidationParameters {
   double thinRegimeLength1 = 1e-3;
   double thinRegimeRatio2 = 0.;
   double thinRegimeLength2 = 6.9e-3;
+  // Step limit for the thin-regime law.  The explicit interface update uses
+  // the growth rate at the start of each step, and E decays over L1 and L2,
+  // which are comparable to one CFL step, so a planar film grew up to 2.4 %
+  // too thick.  With the law on, Oxidation::applyCFLLimited also limits the
+  // step so that the law's share of the growth rate, k E C* / N in the planar
+  // form, changes by at most this fraction of the growth rate per step at
+  // every Si crossing:  (|dE/dX| / Q) dX/dt dt <= fraction, dX/dt = alpha
+  // times the crossing's front speed.  0: no limit.
+  double thinRegimeStepFraction = 0.01;
 
   // Crystal orientation factor on reaction rate.
   // k(n) = k * [1 + (reactionRateRatio111 - 1) * (1 - (n . crystalAxis)^2)]
@@ -208,6 +217,8 @@ private:
   T normalizedResidual_ = std::numeric_limits<T>::max();
   bool lastSolveConverged_ = false;
   T maxScalarVelocity_ = 0.;
+  // Thin-regime step limit of the last solve (see thinRegimeStepFraction).
+  T thinRegimeTimeLimit_ = std::numeric_limits<T>::infinity();
   bool solved = false;
   bool nodesDirty_ = true; // true → rebuild grid/nodes on next apply()
   mutable std::string
@@ -248,6 +259,9 @@ private:
   // crossing, and the crossings of the oxide's outer boundary (ambient and
   // mask faces, index units) bucketed for the nearest-point search.
   std::vector<T> faceThickness_;
+  // |dE/dX| / Q (1/um) at every REACTION face crossing for the step limit
+  // (see thinRegimeStepFraction); empty when the limit is off.
+  std::vector<T> faceThinRegimeSlope_;
   std::vector<Vec3D<T>> outerPoints_;
   std::vector<Vec3D<T>> outerNormals_; // the outer surface's unit normal there
   std::unordered_map<std::int64_t, std::vector<std::uint32_t>> outerBuckets_;
@@ -580,6 +594,7 @@ public:
     maxScalarVelocity_ = 0.;
     for (const T speed : faceFrontSpeed_)
       maxScalarVelocity_ = std::max(maxScalarVelocity_, speed);
+    updateThinRegimeTimeLimit();
 
     solved = true;
   }
@@ -749,6 +764,10 @@ public:
   T getResidual() const { return residual; }
   T getNormalizedResidual() const { return normalizedResidual_; }
   bool lastSolveConverged() const { return lastSolveConverged_; }
+  /// Largest step (hr) that keeps the thin-regime law's change within
+  /// OxidationParameters::thinRegimeStepFraction at every Si crossing, from
+  /// the last solve; infinity when the law or the limit is off.
+  T getThinRegimeTimeLimit() const { return thinRegimeTimeLimit_; }
   std::size_t getNumberOfSolutionNodes() const { return nodes.size(); }
   bool hasFiniteConcentrationField() const {
     for (const auto &node : nodes)
@@ -1787,8 +1806,10 @@ private:
 
   // Reaction rate at the crossing of REACTION face fi of node i: the
   // normal-stress law with the stress at the crossing, the orientation factor
-  // with the crossing's normal.
-  T interfaceReactionRate(std::size_t i, unsigned fi) const {
+  // with the crossing's normal.  thinSlope, if given, receives the crossing's
+  // thinRegimeSlope for the step limit.
+  T interfaceReactionRate(std::size_t i, unsigned fi,
+                          T *thinSlope = nullptr) const {
     const std::size_t n = nodes.size();
     T rate = parameters.reactionRate;
     if (parameters.reactionActivationVolume != T(0)) {
@@ -1810,19 +1831,46 @@ private:
       rate *=
           T(1) + (parameters.reactionRateRatio111 - T(1)) * (T(1) - dot * dot);
     }
-    if (thinRegimeOn() && faceThickness_.size() == 2 * D * n)
-      rate *= thinRegimeFactor(faceThickness_[fi * n + i], rate);
+    if (thinRegimeOn() && faceThickness_.size() == 2 * D * n) {
+      const T thickness = faceThickness_[fi * n + i];
+      if (thinSlope)
+        *thinSlope = thinRegimeSlope(thickness, rate);
+      rate *= thinRegimeFactor(thickness, rate);
+    }
     return rate;
   }
 
   void updateFaceRates() {
     const std::size_t n = nodes.size();
     faceReactionRate_.assign(2 * D * n, T(0));
+    const bool slopes = thinRegimeOn() &&
+                        parameters.thinRegimeStepFraction > 0. &&
+                        faceThickness_.size() == 2 * D * n;
+    faceThinRegimeSlope_.assign(slopes ? 2 * D * n : 0, T(0));
 #pragma omp parallel for schedule(static)
     for (std::size_t i = 0; i < n; ++i)
       for (unsigned fi = 0; fi < 2 * D; ++fi)
         if (faceBCTypes_[fi * n + i] == Boundary::REACTION)
-          faceReactionRate_[fi * n + i] = interfaceReactionRate(i, fi);
+          faceReactionRate_[fi * n + i] = interfaceReactionRate(
+              i, fi, slopes ? &faceThinRegimeSlope_[fi * n + i] : nullptr);
+  }
+
+  // Step limit of the thin-regime law (see thinRegimeStepFraction): at every
+  // crossing the growth rate dX/dt = alpha x front speed moves the thickness
+  // by dX/dt dt per step, and the law's share of the growth rate changes by
+  // thinRegimeSlope dX/dt dt.
+  void updateThinRegimeTimeLimit() {
+    thinRegimeTimeLimit_ = std::numeric_limits<T>::infinity();
+    if (faceThinRegimeSlope_.empty() ||
+        faceThinRegimeSlope_.size() != faceFrontSpeed_.size())
+      return;
+    const T fraction = T(parameters.thinRegimeStepFraction);
+    const T expansion = T(parameters.expansionCoefficient);
+    for (std::size_t k = 0; k < faceFrontSpeed_.size(); ++k) {
+      const T change = faceThinRegimeSlope_[k] * expansion * faceFrontSpeed_[k];
+      if (change > T(0))
+        thinRegimeTimeLimit_ = std::min(thinRegimeTimeLimit_, fraction / change);
+    }
   }
 
   T faceRate(std::size_t i, unsigned fi) const {
@@ -1951,6 +1999,33 @@ private:
     const T q = T(1) / (T(1) + eps) + enhancement;
     const T denominator = T(1) - q * eps;
     return denominator > q * T(1e-3) ? q / denominator : T(1e3);
+  }
+  // |dE/dX| / Q (1/um) at thickness X for the base rate k (see
+  // thinRegimeRatio1): the relative change of the planar growth rate k Q C*/N
+  // per unit thickness that the law's terms carry.  The Deal-Grove part
+  // changes over the thickness itself and needs no limit beyond the CFL step.
+  T thinRegimeSlope(T thickness, T rate) const {
+    if (!std::isfinite(thickness) || !(rate > T(0)))
+      return T(0);
+    T enhancement = T(0), slope = T(0);
+    if (parameters.thinRegimeRatio1 > 0. && parameters.thinRegimeLength1 > 0.) {
+      const T term = T(parameters.thinRegimeRatio1) *
+                     std::exp(-thickness / T(parameters.thinRegimeLength1));
+      enhancement += term;
+      slope += term / T(parameters.thinRegimeLength1);
+    }
+    if (parameters.thinRegimeRatio2 > 0. && parameters.thinRegimeLength2 > 0.) {
+      const T term = T(parameters.thinRegimeRatio2) *
+                     std::exp(-thickness / T(parameters.thinRegimeLength2));
+      enhancement += term;
+      slope += term / T(parameters.thinRegimeLength2);
+    }
+    if (!(slope > T(0)))
+      return T(0);
+    T resistance = thickness / T(parameters.diffusionCoefficient);
+    if (parameters.transferCoefficient > 0.)
+      resistance += T(1) / T(parameters.transferCoefficient);
+    return slope / (T(1) / (T(1) + rate * resistance) + enhancement);
   }
   // Beyond 12 decay lengths the enhancement is below 1e-5 of the rate.
   T thinRegimeReach() const {

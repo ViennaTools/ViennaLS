@@ -22,6 +22,10 @@
 //    (alpha - 1) times the front speed.  The velocity fallback more than 4
 //    cells from the front (on the surface of the film) carries no
 //    thin-regime factor, so it stays at or below k C* / (N alpha).
+// 4. Step limit of a planar film: the law's share of the growth rate,
+//    k E C* / N, changes by the fraction f per step at
+//    dt = f / ((|dE/dX| / Q) dX/dt) = f N / (k C* |dE/dX|), dX/dt = k C* Q / N;
+//    no limit with the law off or f = 0.
 #include <lsBooleanOperation.hpp>
 #include <lsDomain.hpp>
 #include <lsMakeGeometry.hpp>
@@ -64,6 +68,7 @@ ls::OxidationParameters lawParameters(bool on) {
   auto params = ls::OxidationPresets::wet1000CDealGrove100();
   params.velocitySign = -1.;
   params.reactionActivationVolume = 0.;
+  params.diffusionActivationVolume = 0.; // stress-free, like Eq. [9]
   params.tolerance = 1e-13;
   params.maxIterations = 100000;
   if (on) {
@@ -193,11 +198,47 @@ void testCflSpeed() {
   VC_TEST_ASSERT(fallback <= zeroThickness * (1. + 1e-12))
 }
 
+void testStepLimit() {
+  for (const T x0 : {0.0051, 0.0123, 0.0307}) {
+    const auto params = lawParameters(true);
+    auto diffusion = ls::OxidationDiffusion<T, D>::New(
+        makePlane(0.), makePlane(x0), params);
+    diffusion->apply();
+    VC_TEST_ASSERT(diffusion->lastSolveConverged())
+    const T slope =
+        params.thinRegimeRatio1 / params.thinRegimeLength1 *
+            std::exp(-x0 / params.thinRegimeLength1) +
+        params.thinRegimeRatio2 / params.thinRegimeLength2 *
+            std::exp(-x0 / params.thinRegimeLength2);
+    const T exact = params.thinRegimeStepFraction *
+                    params.oxidantMoleculeDensity /
+                    (params.reactionRate * params.equilibriumConcentration *
+                     slope);
+    const T limit = diffusion->getThinRegimeTimeLimit();
+    std::printf("planar film %.1f nm, step fraction %.3f: step limit %.6e hr, "
+                "exact %.6e (%+.1e)\n",
+                x0 * 1e3, params.thinRegimeStepFraction, limit, exact,
+                limit / exact - 1.);
+    VC_TEST_ASSERT(std::abs(limit / exact - 1.) < 1e-6)
+  }
+  const T x0 = 0.0123;
+  auto off = lawParameters(false);
+  auto noLimit = lawParameters(true);
+  noLimit.thinRegimeStepFraction = 0.;
+  for (const auto &params : {off, noLimit}) {
+    auto diffusion = ls::OxidationDiffusion<T, D>::New(
+        makePlane(0.), makePlane(x0), params);
+    diffusion->apply();
+    VC_TEST_ASSERT(std::isinf(diffusion->getThinRegimeTimeLimit()))
+  }
+}
+
 int main() {
   omp_set_num_threads(2);
   viennacore::Logger::setLogLevel(viennacore::LogLevel::WARNING);
   testThickness();
   testFrontSpeed();
   testCflSpeed();
+  testStepLimit();
   return 0;
 }

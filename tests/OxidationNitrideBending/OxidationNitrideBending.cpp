@@ -16,7 +16,7 @@
 // shear modulus of the free-surface corners, which holds a rigid rotation of
 // the surface back: at 1e-3 of the corner modulus the arms bend 15-25 % too
 // little at every grid spacing (a vertical force at the free end), at 1e-6
-// (the value used) 0.03 %.
+// (the value used) less than 0.04 %.
 #include <lsDomain.hpp>
 #include <lsInterior.hpp>
 #include <lsMakeGeometry.hpp>

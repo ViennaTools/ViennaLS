@@ -410,6 +410,7 @@ template <class T, int D> class Oxidation {
   SmartPointer<OxidationDiffusion<T, D>> diffusionField;
   SmartPointer<OxidationDeformation<T, D>> deformationField;
   T lastMaxVelocity_ = T(0);
+  T lastThinRegimeTimeLimit_ = std::numeric_limits<T>::infinity();
 
   GpuMode gpuMode_ = GpuMode::Cpu;
   std::unordered_map<std::size_t, T> concentrationCache_;
@@ -492,6 +493,10 @@ public:
 
   /// Maximum interface velocity (µm/hr) from the most recent CFL-limited step.
   T getLastMaxVelocity() const { return lastMaxVelocity_; }
+
+  /// Thin-regime step limit (hr) from the most recent step, infinity when the
+  /// law or its limit is off (see OxidationParameters::thinRegimeStepFraction).
+  T getLastThinRegimeTimeLimit() const { return lastThinRegimeTimeLimit_; }
 
   /// Execute one oxidation time step of duration advectionTime.
   void apply(T advectionTime) { applyImpl(advectionTime, std::nullopt); }
@@ -643,7 +648,10 @@ private:
           return maxVelocity;
         };
 
+    // The CFL step of the fastest surface, and the thin-regime step limit of
+    // the solve just made (OxidationParameters::thinRegimeStepFraction).
     auto cflLimitedTime = [&](T trialTime, T maxVelocity) {
+      trialTime = std::min(trialTime, diffusionField->getThinRegimeTimeLimit());
       if (maxVelocity <= std::numeric_limits<T>::epsilon())
         return trialTime;
       const T gridDelta = siInterface->getGrid().getGridDelta();
@@ -714,6 +722,7 @@ private:
         }
 
         lastMaxVelocity_ = computeMaxVelocity(ambientVelocity);
+        lastThinRegimeTimeLimit_ = diffusionField->getThinRegimeTimeLimit();
         accepted = true;
         break;
       }
@@ -733,6 +742,7 @@ private:
                  ? std::string(".")
                  : std::string(" (") + lastFieldFailureReason + ")."));
       ambientVelocity = makeAmbientVelocity();
+      lastThinRegimeTimeLimit_ = diffusionField->getThinRegimeTimeLimit();
     }
 
     concentrationCache_ = diffusionField->getConcentrationCache();

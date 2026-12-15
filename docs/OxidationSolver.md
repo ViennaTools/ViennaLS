@@ -35,9 +35,14 @@ B    = B₀    · exp(−E_B   / k_B T)
 B/A  = BoA₀  · exp(−E_BoA / k_B T)
 ```
 
-The temperature-dependent Arrhenius table is implemented in `psOxidation.hpp`
-(`dealGroveRow()`). Separate regimes apply for dry oxidation above and below 950 °C
-(Massoud, Plummer & Irene, *J. Electrochem. Soc.* **132**, 2685, 1985).
+The Arrhenius laws are `OxidationPresets::dealGroveRates` in `lsOxidationPresets.hpp`,
+with one law for B and one for B/A at all temperatures for each oxidant: dry O₂ from
+SUPREM-III (Ho, Plummer, Hansen & Dutton, *IEEE Trans. Electron Devices* **30**, 1438,
+1983) and pyrogenic steam from Deal (*J. Electrochem. Soc.* **125**, 576, 1978,
+Table II). ViennaPS (`psOxidation`) evaluates them at its process temperature.
+`OxidationPresets::dealGroveParameters` turns B and B/A into the parameters of the
+solver in normalized units (C* = N = 1, so B = 2D): D = B/2 and k_s = B/A, with the gas
+transfer coefficient and the volume ratio of the presets.
 
 ### Orientation Dependence
 
@@ -52,7 +57,8 @@ where n̂ is the outward normal at the Si/SiO2 crossing, â is the wafer-normal
 crystal axis (the last axis: y in 2-D, z in 3-D; ViennaPS sets it, the ViennaLS
 default is the 2-D one), and r = `reactionRateRatio111` is the ratio
 of the perpendicular-face rate to the bulk-orientation rate. For Si(100): r = 1.45
-(perpendicular faces are (110)-like); for Si(111): r = 1/1.68; for Si(110): r = 1/1.45.
+(perpendicular faces are (110)-like); for Si(111): r = 1/1.68; for Si(110): r = 1/1.45
+(`OxidationPresets::orientationRatio`).
 This captures the Bird's-Beak anisotropy observed in LOCOS without requiring explicit
 crystal-plane tracking.
 
@@ -88,8 +94,26 @@ front distance); the reaction law is evaluated at every interface point (§4) wi
 with each law alone and with both (test `OxidationKaoCylinder`).  The reaction factor is clamped to [0.1, 1]: stress only retards the
 reaction.  Kao's interface stress is compressive for convex and concave Si alike, and
 a tension-enhanced rate deepens any dent in a convex front (the oxide's tensile hoop
-stress pulls a dent open), which made Kao pillars dent by ~13 nm in 0.1 h.  The presets
-keep `V_k = 1.76×10⁻³⁵ m³` and `V_D = 0`, i.e. the coupling is effectively off.
+stress pulls a dent open), which made Kao pillars dent by ~13 nm in 0.1 h.  The model's
+values are those of `OxidationPresets::kaoStressLaws`, fitted to the Kao cylinders:
+`V_k = 10 Å³`, and `V_D = 42 Å³` wet and `25.5 Å³` dry under compression only. The
+wet preset `wet1000CDealGrove100` uses them. `OxidationParameters` itself keeps both
+laws off (`V_k = V_D = 0`).
+
+With `diffusionCompressionOnly` the diffusivity law acts only under compression
+(p > p_ref), and tension leaves D unchanged:
+
+```
+D_eff = D · min(1, exp(−(p − p_ref) · V_D / (k_B T)))
+```
+
+This is the law of Senez et al., IEEE TED 43, 720 (1996), Eq. 1.  Sutardja and
+Oldham, IEEE TED 36, 2415 (1989), needed a cap on the tension enhancement to fit
+Kao's convex cylinders, with D_max/D₀ = 1.0 at 1100 and 1200 °C, 1.1 at 1000 °C and
+up to 2.0 at 800 °C (their Table I).  The option is off in `OxidationParameters`,
+where the law acts on both signs.  `OxidationPresets::kaoStressLaws` turns it on with
+the activation volumes above, and ViennaPS (`psOxidation`) takes that preset by
+default.
 
 ---
 
@@ -225,8 +249,9 @@ with boundary conditions at every face that crosses a level-set surface:
 | **MASK** (LOCOS) | Robin or Dirichlet: `C = C_mask` (small non-zero value) |
 
 In the limit h → ∞ the ambient BC becomes Dirichlet C = C* (instantaneous gas-phase
-replenishment), which is the classical Deal-Grove assumption. The default transfer
-coefficient of 100 µm/hr approximates this well.
+replenishment), which is the classical Deal-Grove assumption. The transfer coefficient
+of the presets, `OxidationPresets::gasTransferCoefficient` = 100 µm/hr, approximates
+this well.
 
 Every face carries the harmonic mean of its two nodes' D, which keeps the flux
 conservative where D varies with the pressure (and continuous across the mask/oxide
@@ -261,7 +286,8 @@ v_Si = −k_eff(p) · C(x_Si) / (N · ρ)
 ```
 
 where C(x_Si) is the concentration at the sub-grid reaction-surface crossing and
-ρ normalises by the atomic density. The expansion coefficient β = 2.27 splits this
+ρ normalises by the atomic density. The expansion coefficient β = 2.27
+(`OxidationPresets::oxideVolumeRatio`) splits this
 into the Si recession rate (inward, 1/β) and the ambient growth rate (outward,
 (β−1)/β).
 
@@ -283,7 +309,8 @@ motion, the traction-free oxide/gas surface and, in LOCOS mode, the nitride mask
 
 with the Cauchy stress σ = −p·I + s, compression positive in p, and s the
 Maxwell deviatoric stress of §6.2: G = shear modulus (~3×10¹⁰ Pa), η = viscosity
-(~10¹⁰ Pa·hr at 1000 °C, Arrhenius-scaled), relaxation time τ = η/G (or
+(`OxidationPresets::oxideViscosity`, an Arrhenius law per oxidant: 1.1×10¹⁰ Pa·hr wet
+and 3.0×10¹³ Pa·hr dry at 1000 °C), relaxation time τ = η/G (or
 `stressRelaxationTime`). There is no volumetric elastic law: the oxide is
 incompressible.
 
@@ -402,11 +429,15 @@ grid:
   survives a free surface; extrapolating every component to zero strips it
   from the top cell row of each step of a sloped surface (a bending nitride
   then hinges). A corner with two or more gas points lies on the surface and
-  carries the traction-free shear (P σ P)_ce of its solid points, plus 10⁻³ of
+  carries the traction-free shear (P σ P)_ce of its solid points, plus 10⁻⁶ of
   the material modulus so that a one-cell feature of a level set stays
-  attached; a gas face in its stencil takes the value of its partner face. A
-  corner with one gas point (a step of the surface) keeps its full shear and
-  needs no gas face.
+  attached; a gas face in its stencil takes the value of its partner face.
+  That copy drops one of the two velocity derivatives of the corner's shear
+  rate, so a rigid rotation of the surface reads as shear and the residual
+  modulus holds it back. At 10⁻³ the free nitride arms of the
+  OxidationNitrideBending test bend 15 to 25 % too little at every grid
+  spacing, at 10⁻⁶ within 0.04 % of the beam solution. A corner with one gas
+  point (a step of the surface) keeps its full shear and needs no gas face.
 - **Oxide/nitride.** One velocity field for both materials. The corner modulus
   is the harmonic mean over the corner's solid points (η_impl for oxide, μΔt for
   nitride), so velocity and traction are continuous across the interface.
@@ -461,7 +492,12 @@ The coupled velocity–pressure system is solved exactly:
   faster on a 3-D LOCOS corner of 360k unknowns (0.40 vs 3.9 s per solve,
   10 CPU threads; break-even near 15k unknowns). ILU0 is needed on the GPU
   too: SPAI0, damped Jacobi and Chebyshev velocity smoothers do not
-  converge on the LOCOS stack.
+  converge on the LOCOS stack. On the GPU it is AMGCL's cuSPARSE
+  specialization (`amgcl/relaxation/cusparse_ilu0.hpp`), which factors each
+  level on the device and solves its triangular systems exactly, as the CPU
+  does. AMGCL's generic ILU0 for the CUDA backend applies the factors by two
+  damped Jacobi sweeps, and with the 1 nm conversion zone it left 3-D
+  solves of a LOCOS corner unconverged at 3000 iterations.
 
 A closed oxide (no gas contact and no nitride) pins the pressure to
 `ambientPressure` at its first grid point.
@@ -566,6 +602,28 @@ The outer loop in `psOxidation.hpp` accumulates steps until the total time reach
 the requested oxidation time, growing each step up to `maxStepGrowth = 2×` the
 previous accepted step to avoid oscillations. If a solve fails to converge, the step
 is halved (up to 16 retries) before throwing.
+
+With the thin-regime law on (`OxidationParameters::thinRegimeRatio1/2`, Massoud's
+Eq. [9] in dry O₂, constants in `OxidationPresets::massoudThinRegime`), the step has
+a second limit. The law's enhancement
+E = R₁ e^(−X/L₁) + R₂ e^(−X/L₂) decays over L₁ ≈ 1 nm and L₂ ≈ 7 nm, comparable to
+the growth in one CFL step, and the explicit update uses the rate at the start of
+the step, so without a limit a planar film at 1000 °C grew 1.6 % thicker than
+Eq. [9]. At every Si
+crossing the step is limited to
+
+```
+Δt ≤ f / ((|dE/dX| / Q) · dX/dt),    Q = 1/(1 + ε) + E,
+```
+
+ε = k (X/D + 1/h) and dX/dt the crossing's front speed times the expansion
+coefficient (2.27), so the law's share of the planar growth
+rate changes by at most the fraction f = `thinRegimeStepFraction` (default 0.01, 0 =
+off) per step. The CFL check takes the smaller of the two limits, and
+`psOxidation.hpp` carries `getLastThinRegimeTimeLimit()` into its next step estimate.
+Planar dry films at 800, 900 and 1000 °C then lie 0.15 to 0.30 % above Eq. [9]
+at every output, with 79 to 121 steps per run against 11 to 15 without the law,
+and at most one step per run is cut and solved again.
 
 ---
 
@@ -716,5 +774,5 @@ derivatives, forward Euler for time (controllable via `setSpatialScheme` /
 | `lsOxidationMask.hpp` | Nitride parameters; barrier-only mask carry |
 | `lsOxidationModel.hpp` | Pressure–concentration coupling loop (Aitken Δ²) |
 | `lsOxidation.hpp` | Per-step orchestrator: CFL stepping, advection, interior fill |
-| `lsOxidationPresets.hpp` | Named parameter presets (wet/dry at 1000 °C, SiN mask) |
-| `psOxidation.hpp` (ViennaPS) | High-level process model: Arrhenius table, domain management |
+| `lsOxidationPresets.hpp` | Model laws and constants (rate constants and their solver parameters, gas transfer, volume ratio, orientation ratio, stress laws, thin regime, oxide viscosity and mechanics, SiN creep) and named presets |
+| `psOxidation.hpp` (ViennaPS) | High-level process model: process conditions to the ViennaLS laws, domain management |

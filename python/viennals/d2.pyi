@@ -917,6 +917,10 @@ class Oxidation:
         """
         Maximum interface velocity (µm/hr) from the most recent CFL step.
         """
+    def getLastThinRegimeTimeLimit(self) -> float:
+        """
+        Thin-regime step limit (hr) from the most recent step; infinity when the law or its limit is off.
+        """
     def setAmbientInterface(self, arg0: Domain) -> None:
         ...
     def setCouplingParameters(self, arg0: viennals._core.OxidationCouplingParameters) -> None:
