@@ -56,10 +56,9 @@ LevelSet makePlane(T height, T angle = 0.) {
   // distance between two such planes is the difference of their heights
   auto levelSet = LevelSet::New(bounds, boundaries, gridDelta);
   ls::MakeGeometry<T, D>(
-      levelSet,
-      ls::Plane<T, D>::New(
-          ls::VectorType<T, D>{T(0), height / std::cos(angle)},
-          ls::VectorType<T, D>{std::sin(angle), std::cos(angle)}))
+      levelSet, ls::Plane<T, D>::New(
+                    ls::VectorType<T, D>{T(0), height / std::cos(angle)},
+                    ls::VectorType<T, D>{std::sin(angle), std::cos(angle)}))
       .apply();
   return levelSet;
 }
@@ -123,7 +122,8 @@ void testThickness() {
       // a point of the Si plane
       const T x = s * std::cos(angle), y = -s * std::sin(angle);
       worst = std::max(
-          worst, std::abs(diffusion->localOxideThickness({x, y, 0.}) / x0 - 1.));
+          worst,
+          std::abs(diffusion->localOxideThickness({x, y, 0.}) / x0 - 1.));
     }
     std::printf("film tilted by %.2f rad: largest thickness error %.2e\n",
                 angle, worst);
@@ -136,8 +136,8 @@ void testFrontSpeed() {
     T speed[2];
     for (int on = 0; on < 2; ++on) {
       const auto params = lawParameters(on);
-      auto diffusion = ls::OxidationDiffusion<T, D>::New(
-          makePlane(0.), makePlane(x0), params);
+      auto diffusion = ls::OxidationDiffusion<T, D>::New(makePlane(0.),
+                                                         makePlane(x0), params);
       diffusion->apply();
       VC_TEST_ASSERT(diffusion->lastSolveConverged())
       speed[on] = std::abs(
@@ -146,13 +146,13 @@ void testFrontSpeed() {
       const T eps = k * (1. / params.transferCoefficient +
                          x0 / params.diffusionCoefficient);
       T q = 1. / (1. + eps); // Deal-Grove
-      if (on)               // plus Massoud's terms, Eq. [9]
-        q += params.thinRegimeRatio1 *
-                 std::exp(-x0 / params.thinRegimeLength1) +
-             params.thinRegimeRatio2 * std::exp(-x0 / params.thinRegimeLength2);
-      const T exact = k * params.equilibriumConcentration * q /
-                      (params.oxidantMoleculeDensity *
-                       params.expansionCoefficient);
+      if (on)                // plus Massoud's terms, Eq. [9]
+        q +=
+            params.thinRegimeRatio1 * std::exp(-x0 / params.thinRegimeLength1) +
+            params.thinRegimeRatio2 * std::exp(-x0 / params.thinRegimeLength2);
+      const T exact =
+          k * params.equilibriumConcentration * q /
+          (params.oxidantMoleculeDensity * params.expansionCoefficient);
       std::printf("planar film %.1f nm, law %s: front speed %.6f um/hr, exact "
                   "%.6f (%+.1e)\n",
                   x0 * 1e3, on ? "on " : "off", speed[on], exact,
@@ -201,19 +201,17 @@ void testCflSpeed() {
 void testStepLimit() {
   for (const T x0 : {0.0051, 0.0123, 0.0307}) {
     const auto params = lawParameters(true);
-    auto diffusion = ls::OxidationDiffusion<T, D>::New(
-        makePlane(0.), makePlane(x0), params);
+    auto diffusion =
+        ls::OxidationDiffusion<T, D>::New(makePlane(0.), makePlane(x0), params);
     diffusion->apply();
     VC_TEST_ASSERT(diffusion->lastSolveConverged())
-    const T slope =
-        params.thinRegimeRatio1 / params.thinRegimeLength1 *
-            std::exp(-x0 / params.thinRegimeLength1) +
-        params.thinRegimeRatio2 / params.thinRegimeLength2 *
-            std::exp(-x0 / params.thinRegimeLength2);
-    const T exact = params.thinRegimeStepFraction *
-                    params.oxidantMoleculeDensity /
-                    (params.reactionRate * params.equilibriumConcentration *
-                     slope);
+    const T slope = params.thinRegimeRatio1 / params.thinRegimeLength1 *
+                        std::exp(-x0 / params.thinRegimeLength1) +
+                    params.thinRegimeRatio2 / params.thinRegimeLength2 *
+                        std::exp(-x0 / params.thinRegimeLength2);
+    const T exact =
+        params.thinRegimeStepFraction * params.oxidantMoleculeDensity /
+        (params.reactionRate * params.equilibriumConcentration * slope);
     const T limit = diffusion->getThinRegimeTimeLimit();
     std::printf("planar film %.1f nm, step fraction %.3f: step limit %.6e hr, "
                 "exact %.6e (%+.1e)\n",
@@ -226,8 +224,8 @@ void testStepLimit() {
   auto noLimit = lawParameters(true);
   noLimit.thinRegimeStepFraction = 0.;
   for (const auto &params : {off, noLimit}) {
-    auto diffusion = ls::OxidationDiffusion<T, D>::New(
-        makePlane(0.), makePlane(x0), params);
+    auto diffusion =
+        ls::OxidationDiffusion<T, D>::New(makePlane(0.), makePlane(x0), params);
     diffusion->apply();
     VC_TEST_ASSERT(std::isinf(diffusion->getThinRegimeTimeLimit()))
   }

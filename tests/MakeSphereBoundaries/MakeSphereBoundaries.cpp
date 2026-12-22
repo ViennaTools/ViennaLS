@@ -21,8 +21,7 @@ template <int D> void testSphere(const ls::VectorType<double, D> &centre) {
   for (int i = 0; i < D; ++i) {
     bounds[2 * i] = 0.;
     bounds[2 * i + 1] = 1.;
-    boundaries[i] =
-        ls::Domain<double, D>::BoundaryType::REFLECTIVE_BOUNDARY;
+    boundaries[i] = ls::Domain<double, D>::BoundaryType::REFLECTIVE_BOUNDARY;
   }
   auto levelSet = ls::SmartPointer<ls::Domain<double, D>>::New(
       bounds, boundaries, gridDelta);

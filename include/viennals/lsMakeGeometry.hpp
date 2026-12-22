@@ -244,17 +244,16 @@ private:
     }
     // The search box ends one point beyond the last grid point: drop what
     // lies outside the domain (inserting it corrupts the level set).
-    pointData.erase(std::remove_if(pointData.begin(), pointData.end(),
-                                   [&grid](const auto &point) {
-                                     for (unsigned j = 0; j < D; ++j)
-                                       if (point.first[j] <
-                                               grid.getMinGridPoint(j) ||
-                                           point.first[j] >
-                                               grid.getMaxGridPoint(j))
-                                         return true;
-                                     return false;
-                                   }),
-                    pointData.end());
+    pointData.erase(
+        std::remove_if(pointData.begin(), pointData.end(),
+                       [&grid](const auto &point) {
+                         for (unsigned j = 0; j < D; ++j)
+                           if (point.first[j] < grid.getMinGridPoint(j) ||
+                               point.first[j] > grid.getMaxGridPoint(j))
+                             return true;
+                         return false;
+                       }),
+        pointData.end());
 
     levelSet->insertPoints(pointData);
     levelSet->getDomain().segment();

@@ -245,7 +245,7 @@ struct OxidationPresets {
     OxidationDeformationParameters params;
     params.viscosity = oxideViscosity(temperatureCelsius, wet); // Pa·hr
     params.shearModulus = 3.e10;                                // Pa
-    params.shearActivationVolume = 3.e-28; // m^3 (300 A^3)
+    params.shearActivationVolume = 3.e-28;                      // m^3 (300 A^3)
     params.stressTimeStep = timeStep;
     return params;
   }

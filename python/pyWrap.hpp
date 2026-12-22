@@ -164,9 +164,8 @@ inline void bindOxidationSharedTypes(py::module &module) {
                   py::arg("orientation"), py::arg("pressure") = 1.)
       .def_static("orientationRatio", &OxidationPresets::orientationRatio,
                   py::arg("orientation"))
-      .def_static("dealGroveParameters",
-                  &OxidationPresets::dealGroveParameters, py::arg("rates"),
-                  py::arg("temperatureCelsius"))
+      .def_static("dealGroveParameters", &OxidationPresets::dealGroveParameters,
+                  py::arg("rates"), py::arg("temperatureCelsius"))
       .def_static("wet1000CDealGrove100",
                   &OxidationPresets::wet1000CDealGrove100)
       .def_static("kaoStressLaws", &OxidationPresets::kaoStressLaws,

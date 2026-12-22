@@ -607,9 +607,9 @@ public:
       if (sum[M - 1] < T(0.5)) {
         nrm[D - 1] = T(1); // no band in reach: a film parallel to the wafer
       } else if constexpr (D == 2) {
-        const T angle = T(0.5) * std::atan2(T(2) * N[tensorIndex(0, 1)],
-                                            N[tensorIndex(0, 0)] -
-                                                N[tensorIndex(1, 1)]);
+        const T angle =
+            T(0.5) * std::atan2(T(2) * N[tensorIndex(0, 1)],
+                                N[tensorIndex(0, 0)] - N[tensorIndex(1, 1)]);
         nrm[0] = std::cos(angle);
         nrm[1] = std::sin(angle);
       } else {
@@ -660,8 +660,7 @@ public:
                    std::to_string(sigma0 * T(1e-9)) +
                    " GPa in the film plane (orientation window " +
                    std::to_string(window) + " cells)" +
-                   (viscousNitride() ? "; it is held and does not creep"
-                                     : "") +
+                   (viscousNitride() ? "; it is held and does not creep" : "") +
                    ".")
           .print();
     }
@@ -1527,8 +1526,7 @@ public:
       IndexType gap = minIndex;
       while (true) {
         if (lookupNode(gap) == noNode && betweenOxideAndNitride(gap) &&
-            static_cast<T>(reactionSign) * valueAt(reactionIt, gap) >=
-                T(-1e-9))
+            static_cast<T>(reactionSign) * valueAt(reactionIt, gap) >= T(-1e-9))
           gapPoints.push_back(gap);
         if (!increment(gap))
           break;
@@ -4147,8 +4145,8 @@ public:
     const T reach = T(0.5) * d + T(8) * w; // um; the profile ends here
     const int layers = static_cast<int>(std::ceil(reach / h)) + 2;
     // z = 2 eta0 rate / tau_c at the profile peak per unit front speed
-    const T zPeak = T(2) * eta0 * shedding * alpha / tauC /
-                    (T(2) * w * (T(1) - c0));
+    const T zPeak =
+        T(2) * eta0 * shedding * alpha / tauC / (T(2) * w * (T(1) - c0));
     // (1 / h) times the integral of eta0 / eta - 1 over [lo, hi] (um)
     const auto excess = [&](T speed, T lo, T hi) {
       lo = std::max(lo, T(0));

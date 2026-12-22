@@ -37,9 +37,9 @@ constexpr T xOpen = 0.2, xMask = 1.0, maskThick = 0.14, contactEps = 1e-6;
 LevelSet makePlane(double *bounds, ls::Domain<T, D>::BoundaryType *bc,
                    T gridDelta, T y) {
   auto levelSet = LevelSet::New(bounds, bc, gridDelta);
-  ls::MakeGeometry<T, D>(
-      levelSet, ls::Plane<T, D>::New(ls::VectorType<T, D>{0., y},
-                                     ls::VectorType<T, D>{0., 1.}))
+  ls::MakeGeometry<T, D>(levelSet,
+                         ls::Plane<T, D>::New(ls::VectorType<T, D>{0., y},
+                                              ls::VectorType<T, D>{0., 1.}))
       .apply();
   return levelSet;
 }
@@ -100,8 +100,7 @@ Decay run(T gridDelta, T pad, T offset, bool clip, T lambda,
       ls::Domain<T, D>::BoundaryType::INFINITE_BOUNDARY};
   auto si = makePlane(bounds, bc, gridDelta, offset);
   auto ambient = makePlane(bounds, bc, gridDelta, offset + pad);
-  auto mask = makeBox(bounds, bc, gridDelta,
-                      {0., offset + pad - contactEps},
+  auto mask = makeBox(bounds, bc, gridDelta, {0., offset + pad - contactEps},
                       {xMask + 1., offset + pad + maskThick});
   if (clip)
     ls::BooleanOperation<T, D>(ambient, mask,
@@ -172,13 +171,11 @@ int main() {
   const T pad = 0.015;
   const T q = params.reactionRate * pad / params.diffusionCoefficient;
   const T lambda = pad / lowestRoot(q);
-  std::printf("pad %.1f nm, D %.3f um2/hr, k %.3f um/hr: exact decay length "
-              "%.3f nm (thin-film sqrt(D h / k) %.3f nm)\n",
-              pad * 1e3, params.diffusionCoefficient, params.reactionRate,
-              lambda * 1e3,
-              std::sqrt(params.diffusionCoefficient * pad /
-                        params.reactionRate) *
-                  1e3);
+  std::printf(
+      "pad %.1f nm, D %.3f um2/hr, k %.3f um/hr: exact decay length "
+      "%.3f nm (thin-film sqrt(D h / k) %.3f nm)\n",
+      pad * 1e3, params.diffusionCoefficient, params.reactionRate, lambda * 1e3,
+      std::sqrt(params.diffusionCoefficient * pad / params.reactionRate) * 1e3);
 
   // The boundary nodes' stencils are first order (a zero-flux arm always
   // spans one grid spacing, a reaction arm half its crossing distance), so
@@ -192,14 +189,13 @@ int main() {
         const T gridDelta = grids[g];
         const auto r =
             run(gridDelta, pad, offsetCells * gridDelta, clip, lambda, params);
-        std::printf("grid %.3f nm, pad %s, ambient %s: nodes %.3f..%.3f nm "
-                    "(%+.2f..%+.2f %%), Si interface %.3f nm (%+.2f %%)\n",
-                    gridDelta * 1e3,
-                    offsetCells == 0. ? "on grid lines" : "shifted",
-                    clip ? "clipped" : "unclipped", r.rowsMin * 1e3,
-                    r.rowsMax * 1e3, 100. * (r.rowsMin / lambda - 1.),
-                    100. * (r.rowsMax / lambda - 1.), r.front * 1e3,
-                    100. * (r.front / lambda - 1.));
+        std::printf(
+            "grid %.3f nm, pad %s, ambient %s: nodes %.3f..%.3f nm "
+            "(%+.2f..%+.2f %%), Si interface %.3f nm (%+.2f %%)\n",
+            gridDelta * 1e3, offsetCells == 0. ? "on grid lines" : "shifted",
+            clip ? "clipped" : "unclipped", r.rowsMin * 1e3, r.rowsMax * 1e3,
+            100. * (r.rowsMin / lambda - 1.), 100. * (r.rowsMax / lambda - 1.),
+            r.front * 1e3, 100. * (r.front / lambda - 1.));
         // one mode: every row and the interface decay alike
         VC_TEST_ASSERT(std::abs(r.rowsMin / r.front - 1.) < 1e-4 &&
                        std::abs(r.rowsMax / r.front - 1.) < 1e-4)
@@ -212,7 +208,7 @@ int main() {
       std::printf("  error ratios %.2f %.2f, extrapolated %.3f nm (%+.3f %%)\n",
                   e0 / e1, e1 / e2, extrapolated * 1e3,
                   100. * (extrapolated / lambda - 1.));
-      VC_TEST_ASSERT(e1 < 0.05)        // the 2.5 nm grid of the LOCOS runs
+      VC_TEST_ASSERT(e1 < 0.05) // the 2.5 nm grid of the LOCOS runs
       VC_TEST_ASSERT(e0 / e1 > 1.8 && e1 / e2 > 1.8)
       VC_TEST_ASSERT(std::abs(extrapolated / lambda - 1.) < 2e-3)
     }

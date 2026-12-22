@@ -1042,10 +1042,10 @@ private:
         if (gapPoints.size() > 4)
           where += ", ...";
         Logger::getInstance()
-            .addInfo("OxidationDiffusion: " +
-                     std::to_string(gapPoints.size()) +
+            .addInfo("OxidationDiffusion: " + std::to_string(gapPoints.size()) +
                      " grid point(s) between the oxide and the mask taken "
-                     "as oxide" + where + " um.")
+                     "as oxide" +
+                     where + " um.")
             .print();
       }
     }
@@ -1869,7 +1869,8 @@ private:
     for (std::size_t k = 0; k < faceFrontSpeed_.size(); ++k) {
       const T change = faceThinRegimeSlope_[k] * expansion * faceFrontSpeed_[k];
       if (change > T(0))
-        thinRegimeTimeLimit_ = std::min(thinRegimeTimeLimit_, fraction / change);
+        thinRegimeTimeLimit_ =
+            std::min(thinRegimeTimeLimit_, fraction / change);
     }
   }
 
@@ -2039,12 +2040,11 @@ private:
   std::int64_t outerBucketKey(const Vec3D<T> &p, const int *shift) const {
     std::int64_t key = 0;
     for (unsigned d = 0; d < 3; ++d) {
-      const std::int64_t b =
-          (d < D ? static_cast<std::int64_t>(
-                       std::floor(p[d] / outerBucketSize_)) +
-                       shift[d]
-                 : 0) +
-          (std::int64_t(1) << 20);
+      const std::int64_t b = (d < D ? static_cast<std::int64_t>(
+                                          std::floor(p[d] / outerBucketSize_)) +
+                                          shift[d]
+                                    : 0) +
+                             (std::int64_t(1) << 20);
       key = (key << 21) | (b & ((std::int64_t(1) << 21) - 1));
     }
     return key;
@@ -2161,8 +2161,8 @@ private:
             if (j != noNode && nodes[j].inMask) {
               const T a = valueAtMask(maskIt, nodes[id].index);
               const T b = valueAtMask(maskIt, nb);
-              distance = crosses(a, b) ? crossingDistance(a, b)
-                                       : T(0.5) * gridDelta;
+              distance =
+                  crosses(a, b) ? crossingDistance(a, b) : T(0.5) * gridDelta;
               onMask = true;
             }
           }
@@ -2177,10 +2177,9 @@ private:
           // top drifted under the nitride, see classifyBoundary) still lies
           // on the oxide top: the ambient gives its normal unless the mask
           // level set crosses there
-          const bool maskCrosses =
-              onMask && maskInterface != nullptr &&
-              crosses(valueAtMask(maskIt, nodes[id].index),
-                      valueAtMask(maskIt, nb));
+          const bool maskCrosses = onMask && maskInterface != nullptr &&
+                                   crosses(valueAtMask(maskIt, nodes[id].index),
+                                           valueAtMask(maskIt, nb));
           outerNormals_.push_back(
               inBounds(nb)
                   ? normalAt(maskCrosses ? maskIt : ambientIt, nodes[id].index,
@@ -2429,8 +2428,7 @@ private:
     if (!std::isfinite(pressure))
       pressure = parameters.referencePressure;
 
-    T exponent =
-        stressExponent(pressure, parameters.diffusionActivationVolume);
+    T exponent = stressExponent(pressure, parameters.diffusionActivationVolume);
     if (parameters.diffusionCompressionOnly) // tension leaves D at D0
       exponent = std::min(exponent, T(0));
     return parameters.diffusionCoefficient * stressFactor(exponent);

@@ -45,9 +45,9 @@ constexpr T s1 = 1e9, gap = 0.02, contactEps = 1e-6, dt = 1.;
 LevelSet makePlane(double *bounds, ls::Domain<T, D>::BoundaryType *bc,
                    T gridDelta, T y) {
   auto levelSet = LevelSet::New(bounds, bc, gridDelta);
-  ls::MakeGeometry<T, D>(
-      levelSet, ls::Plane<T, D>::New(ls::VectorType<T, D>{0., y},
-                                     ls::VectorType<T, D>{0., 1.}))
+  ls::MakeGeometry<T, D>(levelSet,
+                         ls::Plane<T, D>::New(ls::VectorType<T, D>{0., y},
+                                              ls::VectorType<T, D>{0., 1.}))
       .apply();
   return levelSet;
 }
@@ -161,10 +161,10 @@ Bending run(T gridDelta, T t, T halfLength, T postHalf, T shiftCells,
   const auto rowOf = [&](const viennahrle::Index<D> &index) {
     return static_cast<long>(index[1]);
   };
-  const long rowLo = static_cast<long>(std::ceil((bottom + 0.5 * gridDelta) /
-                                                 gridDelta)),
-             rowHi = static_cast<long>(std::floor((top - 0.5 * gridDelta) /
-                                                  gridDelta));
+  const long rowLo = static_cast<long>(
+                 std::ceil((bottom + 0.5 * gridDelta) / gridDelta)),
+             rowHi = static_cast<long>(
+                 std::floor((top - 0.5 * gridDelta) / gridDelta));
   for (int a = 0; a < 2; ++a) {
     xs[a].assign(rowHi - rowLo + 1, {});
     ws[a].assign(rowHi - rowLo + 1, {});
@@ -227,8 +227,7 @@ int main() {
     }
   }
   const auto locos = run(0.0025, 0.14, 1.0, 0.04, 0., nitride);
-  VC_TEST_ASSERT(
-      std::abs(report("140 nm nitride, grid 2.5 nm (LOCOS runs)", 0.14,
-                      locos)) < 1e-3)
+  VC_TEST_ASSERT(std::abs(report("140 nm nitride, grid 2.5 nm (LOCOS runs)",
+                                 0.14, locos)) < 1e-3)
   return 0;
 }
