@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <optional>
 #include <stdexcept>
@@ -78,6 +79,38 @@ struct OxidationParameters {
   // Stress coupling for diffusion coefficient:
   // D_eff = D * exp(-(p - p_ref) * V_D / (k_B * T)).
   double diffusionActivationVolume = 0.;
+  // true: the diffusivity law acts only under compression, tension leaves
+  // D = D0 (D_eff = D * min(1, exp(...)); Senez et al. 1996 Eq. 1; Sutardja &
+  // Oldham 1989 cap D_max/D0 = 1.0-1.1 at >= 1000 C). false: both signs.
+  bool diffusionCompressionOnly = false;
+
+  // Thin-regime growth-rate enhancement in dry O2 (Massoud, Plummer and Irene,
+  // J. Electrochem. Soc. 132, 2685 (1985), Eq. [9]:
+  //   dX/dt = B / (2X + A) + C1 exp(-X/L1) + C2 exp(-X/L2)).
+  // Applied as a factor on the surface reaction rate k at the local oxide
+  // thickness X (the distance from the Si front crossing to the oxide's outer
+  // boundary, ambient or mask), chosen so that planar growth follows Eq. [9]
+  // exactly:  k' = k (1 + E') with 1 + E' = Q / (1 - Q eps),
+  //   Q = 1 / (1 + eps) + E,  eps = k (X/D + 1/h),
+  //   E = R1 exp(-X/L1) + R2 exp(-X/L2),  R_i = C_i / (B/A).
+  // The denominator 1 - Q eps accounts for the lower interface concentration
+  // that the faster reaction draws.  The extra growth consumes oxidant like
+  // the rest, so none appears where no oxidant arrives (under an impermeable
+  // mask).
+  // R_i = 0: off (default).  Lengths in um.
+  double thinRegimeRatio1 = 0.;
+  double thinRegimeLength1 = 1e-3;
+  double thinRegimeRatio2 = 0.;
+  double thinRegimeLength2 = 6.9e-3;
+  // Step limit for the thin-regime law.  The explicit interface update uses
+  // the growth rate at the start of each step, and E decays over L1 and L2,
+  // which are comparable to one CFL step, so a planar film grew up to 2.4 %
+  // too thick.  With the law on, Oxidation::applyCFLLimited also limits the
+  // step so that the law's share of the growth rate, k E C* / N in the planar
+  // form, changes by at most this fraction of the growth rate per step at
+  // every Si crossing:  (|dE/dX| / Q) dX/dt dt <= fraction, dX/dt = alpha
+  // times the crossing's front speed.  0: no limit.
+  double thinRegimeStepFraction = 0.01;
 
   // Crystal orientation factor on reaction rate.
   // k(n) = k * [1 + (reactionRateRatio111 - 1) * (1 - (n . crystalAxis)^2)]
@@ -184,6 +217,8 @@ private:
   T normalizedResidual_ = std::numeric_limits<T>::max();
   bool lastSolveConverged_ = false;
   T maxScalarVelocity_ = 0.;
+  // Thin-regime step limit of the last solve (see thinRegimeStepFraction).
+  T thinRegimeTimeLimit_ = std::numeric_limits<T>::infinity();
   bool solved = false;
   bool nodesDirty_ = true; // true → rebuild grid/nodes on next apply()
   mutable std::string
@@ -220,6 +255,17 @@ private:
   // pattern into a corrugated front.
   std::vector<Vec3D<T>> faceCrossingNormal_;
   std::vector<T> faceReactionRate_;
+  // Thin-regime law: local oxide thickness (um) at every REACTION face
+  // crossing, and the crossings of the oxide's outer boundary (ambient and
+  // mask faces, index units) bucketed for the nearest-point search.
+  std::vector<T> faceThickness_;
+  // |dE/dX| / Q (1/um) at every REACTION face crossing for the step limit
+  // (see thinRegimeStepFraction); empty when the limit is off.
+  std::vector<T> faceThinRegimeSlope_;
+  std::vector<Vec3D<T>> outerPoints_;
+  std::vector<Vec3D<T>> outerNormals_; // the outer surface's unit normal there
+  std::unordered_map<std::int64_t, std::vector<std::uint32_t>> outerBuckets_;
+  T outerBucketSize_ = T(1);
   std::vector<T> faceFrontSpeed_;
   // The REACTION crossings node by node (faces in order) with what
   // frontVelocityAt sums over them, rebuilt with the front speeds: a query
@@ -320,6 +366,19 @@ public:
     for (unsigned i = 0; i < D; ++i)
       index[i] = std::llround(coordinate[i] / gridDelta);
     return getEffectiveReactionRate(index);
+  }
+
+  /// Local oxide thickness (um) of the thin-regime law at a point (um): the
+  /// distance to the tangent plane of the oxide's outer boundary at its
+  /// nearest crossing, capped at 12 decay lengths.  NaN when the law is off or
+  /// the solver was not applied.
+  T localOxideThickness(const Vec3D<T> &coordinate) const {
+    if (!thinRegimeOn() || outerPoints_.empty())
+      return std::numeric_limits<T>::quiet_NaN();
+    Vec3D<T> p{T(0), T(0), T(0)};
+    for (unsigned d = 0; d < D; ++d)
+      p[d] = coordinate[d] / gridDelta;
+    return nearestOuterDistance(p);
   }
 
   void clearPressureField() {
@@ -535,6 +594,7 @@ public:
     maxScalarVelocity_ = 0.;
     for (const T speed : faceFrontSpeed_)
       maxScalarVelocity_ = std::max(maxScalarVelocity_, speed);
+    updateThinRegimeTimeLimit();
 
     solved = true;
   }
@@ -587,7 +647,13 @@ public:
     // (getReactionBoundaryConcentration would repeat the search that failed)
     const T concentration = boundarySample.found ? boundarySample.concentration
                                                  : getConcentration(index);
-    return parameters.velocitySign * getEffectiveReactionRate(rateIndex) *
+    // With no reaction-boundary node within 4 cells the point lies in thick
+    // oxide or outside it.  No oxide thickness belongs to it, so its rate
+    // carries no thin-regime factor (taken at the point's distance to the
+    // outer boundary, about zero on the surface, the factor would be 10 for
+    // dry O2 at 1000 C).
+    return parameters.velocitySign *
+           getEffectiveReactionRate(rateIndex, boundarySample.found) *
            concentration /
            (parameters.oxidantMoleculeDensity *
             parameters.expansionCoefficient);
@@ -652,12 +718,16 @@ public:
     if (parameters.material >= 0 && material != parameters.material)
       return 0.;
 
-    T bulkVel =
-        std::abs(parameters.velocitySign) * parameters.reactionRate *
-        parameters.equilibriumConcentration /
-        (parameters.oxidantMoleculeDensity * parameters.expansionCoefficient);
-
-    return std::max(maxScalarVelocity_, bulkVel);
+    // After a solve, the fastest Si front speed: the advection moves the
+    // front with the crossing speeds (averaged near the front), so the CFL
+    // step follows the actual growth.  Before the first solve, the speed at
+    // zero oxide thickness, k C* / (N alpha).
+    if (solved)
+      return maxScalarVelocity_;
+    return std::abs(parameters.velocitySign) * parameters.reactionRate *
+           parameters.equilibriumConcentration /
+           (parameters.oxidantMoleculeDensity *
+            parameters.expansionCoefficient);
   }
 
   T getConcentration(const Vec3D<T> &coordinate) const {
@@ -694,6 +764,10 @@ public:
   T getResidual() const { return residual; }
   T getNormalizedResidual() const { return normalizedResidual_; }
   bool lastSolveConverged() const { return lastSolveConverged_; }
+  /// Largest step (hr) that keeps the thin-regime law's change within
+  /// OxidationParameters::thinRegimeStepFraction at every Si crossing, from
+  /// the last solve; infinity when the law or the limit is off.
+  T getThinRegimeTimeLimit() const { return thinRegimeTimeLimit_; }
   std::size_t getNumberOfSolutionNodes() const { return nodes.size(); }
   bool hasFiniteConcentrationField() const {
     for (const auto &node : nodes)
@@ -917,6 +991,65 @@ private:
         break;
     }
 
+    // A grid point between the oxide and the mask that neither level set
+    // claims is oxide.  The oxide top (ambient level set) and the mask are
+    // advected separately; where both are tilted their staircases can step
+    // in neighbouring columns and leave one grid point between an oxide node
+    // and the mask although the film rests on the oxide.  Left out, that
+    // point is gas: the oxide node next to it gets an ambient face at C*,
+    // some 300x the oxidant flux that reaches the Si under the film, for as
+    // long as the gap lasts (one substep; it wrote a bump 250 nm under a
+    // 60-cycle Al2O3 film into the Drob LOCOS runs, front speed x14).  As
+    // oxide, the point takes the mask boundary condition on its mask side
+    // (meshed mask: an internal face to the mask node).
+    if (maskInterface != nullptr) {
+      std::vector<IndexType> gapPoints;
+      IndexType gap = minIndex;
+      while (true) {
+        if (lookupNode(gap) == noNode &&
+            betweenOxideAndMask(gap, maskIt, meshMask) &&
+            reactionSign * valueAt(reactionIt, gap) >= -T(1e-9) &&
+            !isInsideMask(maskIt, gap))
+          gapPoints.push_back(gap);
+        if (!increment(gap))
+          break;
+      }
+      for (const auto &point : gapPoints) {
+        nodeLookupFlat[linearIndex(point)] = nodes.size();
+        T seedConc = parameters.equilibriumConcentration;
+        auto cacheIt =
+            concentrationCache_.find(detail::gridIndexHash<D>(point));
+        if (cacheIt != concentrationCache_.end() &&
+            std::isfinite(cacheIt->second))
+          seedConc = cacheIt->second;
+        Node newNode{point, seedConc};
+        if (parameters.reactionRateRatio111 != T(1) ||
+            parameters.reactionActivationVolume != T(0))
+          newNode.siNormal = computeSiNormal(point, reactionIt);
+        nodes.push_back(newNode);
+      }
+      if (!gapPoints.empty()) {
+        std::string where;
+        for (std::size_t k = 0; k < std::min<std::size_t>(gapPoints.size(), 4);
+             ++k) {
+          where += k ? ", (" : " at (";
+          for (unsigned d = 0; d < D; ++d)
+            where += (d ? " " : "") +
+                     std::to_string(static_cast<double>(gapPoints[k][d]) *
+                                    static_cast<double>(gridDelta));
+          where += ")";
+        }
+        if (gapPoints.size() > 4)
+          where += ", ...";
+        Logger::getInstance()
+            .addInfo("OxidationDiffusion: " + std::to_string(gapPoints.size()) +
+                     " grid point(s) between the oxide and the mask taken "
+                     "as oxide" +
+                     where + " um.")
+            .print();
+      }
+    }
+
     // Precompute per-face boundary intersections into flat face-major arrays.
     // Level-set positions are fixed during the inner solve; one pass per
     // apply().
@@ -974,6 +1107,14 @@ private:
           }
         }
       }
+    }
+
+    if (thinRegimeOn())
+      buildThinRegimeThickness();
+    else {
+      faceThickness_.clear();
+      outerPoints_.clear();
+      outerBuckets_.clear();
     }
 
     interfaceAnchor_.assign(n, Vec3D<T>{T(0), T(0), T(0)});
@@ -1665,8 +1806,10 @@ private:
 
   // Reaction rate at the crossing of REACTION face fi of node i: the
   // normal-stress law with the stress at the crossing, the orientation factor
-  // with the crossing's normal.
-  T interfaceReactionRate(std::size_t i, unsigned fi) const {
+  // with the crossing's normal.  thinSlope, if given, receives the crossing's
+  // thinRegimeSlope for the step limit.
+  T interfaceReactionRate(std::size_t i, unsigned fi,
+                          T *thinSlope = nullptr) const {
     const std::size_t n = nodes.size();
     T rate = parameters.reactionRate;
     if (parameters.reactionActivationVolume != T(0)) {
@@ -1688,17 +1831,47 @@ private:
       rate *=
           T(1) + (parameters.reactionRateRatio111 - T(1)) * (T(1) - dot * dot);
     }
+    if (thinRegimeOn() && faceThickness_.size() == 2 * D * n) {
+      const T thickness = faceThickness_[fi * n + i];
+      if (thinSlope)
+        *thinSlope = thinRegimeSlope(thickness, rate);
+      rate *= thinRegimeFactor(thickness, rate);
+    }
     return rate;
   }
 
   void updateFaceRates() {
     const std::size_t n = nodes.size();
     faceReactionRate_.assign(2 * D * n, T(0));
+    const bool slopes = thinRegimeOn() &&
+                        parameters.thinRegimeStepFraction > 0. &&
+                        faceThickness_.size() == 2 * D * n;
+    faceThinRegimeSlope_.assign(slopes ? 2 * D * n : 0, T(0));
 #pragma omp parallel for schedule(static)
     for (std::size_t i = 0; i < n; ++i)
       for (unsigned fi = 0; fi < 2 * D; ++fi)
         if (faceBCTypes_[fi * n + i] == Boundary::REACTION)
-          faceReactionRate_[fi * n + i] = interfaceReactionRate(i, fi);
+          faceReactionRate_[fi * n + i] = interfaceReactionRate(
+              i, fi, slopes ? &faceThinRegimeSlope_[fi * n + i] : nullptr);
+  }
+
+  // Step limit of the thin-regime law (see thinRegimeStepFraction): at every
+  // crossing the growth rate dX/dt = alpha x front speed moves the thickness
+  // by dX/dt dt per step, and the law's share of the growth rate changes by
+  // thinRegimeSlope dX/dt dt.
+  void updateThinRegimeTimeLimit() {
+    thinRegimeTimeLimit_ = std::numeric_limits<T>::infinity();
+    if (faceThinRegimeSlope_.empty() ||
+        faceThinRegimeSlope_.size() != faceFrontSpeed_.size())
+      return;
+    const T fraction = T(parameters.thinRegimeStepFraction);
+    const T expansion = T(parameters.expansionCoefficient);
+    for (std::size_t k = 0; k < faceFrontSpeed_.size(); ++k) {
+      const T change = faceThinRegimeSlope_[k] * expansion * faceFrontSpeed_[k];
+      if (change > T(0))
+        thinRegimeTimeLimit_ =
+            std::min(thinRegimeTimeLimit_, fraction / change);
+    }
   }
 
   T faceRate(std::size_t i, unsigned fi) const {
@@ -1748,7 +1921,10 @@ private:
     }
   }
 
-  T getEffectiveReactionRate(const IndexType &index) const {
+  // thinRegime = false leaves out the thin-regime factor (for points that
+  // have no oxide thickness, see getScalarVelocity).
+  T getEffectiveReactionRate(const IndexType &index,
+                             bool thinRegime = true) const {
     T rate = parameters.reactionRate;
 
     if (parameters.reactionActivationVolume != T(0)) {
@@ -1789,7 +1965,239 @@ private:
       }
     }
 
+    if (thinRegime && thinRegimeOn() && !outerPoints_.empty())
+      rate *= thinRegimeFactor(nodeThickness(index), rate);
+
     return rate;
+  }
+
+  // Thin-regime law (see OxidationParameters::thinRegimeRatio1).
+  bool thinRegimeOn() const {
+    return (parameters.thinRegimeRatio1 > 0. &&
+            parameters.thinRegimeLength1 > 0.) ||
+           (parameters.thinRegimeRatio2 > 0. &&
+            parameters.thinRegimeLength2 > 0.);
+  }
+  // k' / k at thickness X for the base rate k (see thinRegimeRatio1): planar
+  // growth k Q, the Deal-Grove rate plus k E; capped at 1e3 where k Q would
+  // exceed the diffusion-limited rate (Q eps >= 1, not reached by Table I).
+  T thinRegimeFactor(T thickness, T rate) const {
+    if (!std::isfinite(thickness) || !(rate > T(0)))
+      return T(1);
+    T enhancement = T(0);
+    if (parameters.thinRegimeRatio1 > 0. && parameters.thinRegimeLength1 > 0.)
+      enhancement += T(parameters.thinRegimeRatio1) *
+                     std::exp(-thickness / T(parameters.thinRegimeLength1));
+    if (parameters.thinRegimeRatio2 > 0. && parameters.thinRegimeLength2 > 0.)
+      enhancement += T(parameters.thinRegimeRatio2) *
+                     std::exp(-thickness / T(parameters.thinRegimeLength2));
+    if (enhancement <= T(0))
+      return T(1);
+    T resistance = thickness / T(parameters.diffusionCoefficient);
+    if (parameters.transferCoefficient > 0.)
+      resistance += T(1) / T(parameters.transferCoefficient);
+    const T eps = rate * resistance;
+    const T q = T(1) / (T(1) + eps) + enhancement;
+    const T denominator = T(1) - q * eps;
+    return denominator > q * T(1e-3) ? q / denominator : T(1e3);
+  }
+  // |dE/dX| / Q (1/um) at thickness X for the base rate k (see
+  // thinRegimeRatio1): the relative change of the planar growth rate k Q C*/N
+  // per unit thickness that the law's terms carry.  The Deal-Grove part
+  // changes over the thickness itself and needs no limit beyond the CFL step.
+  T thinRegimeSlope(T thickness, T rate) const {
+    if (!std::isfinite(thickness) || !(rate > T(0)))
+      return T(0);
+    T enhancement = T(0), slope = T(0);
+    if (parameters.thinRegimeRatio1 > 0. && parameters.thinRegimeLength1 > 0.) {
+      const T term = T(parameters.thinRegimeRatio1) *
+                     std::exp(-thickness / T(parameters.thinRegimeLength1));
+      enhancement += term;
+      slope += term / T(parameters.thinRegimeLength1);
+    }
+    if (parameters.thinRegimeRatio2 > 0. && parameters.thinRegimeLength2 > 0.) {
+      const T term = T(parameters.thinRegimeRatio2) *
+                     std::exp(-thickness / T(parameters.thinRegimeLength2));
+      enhancement += term;
+      slope += term / T(parameters.thinRegimeLength2);
+    }
+    if (!(slope > T(0)))
+      return T(0);
+    T resistance = thickness / T(parameters.diffusionCoefficient);
+    if (parameters.transferCoefficient > 0.)
+      resistance += T(1) / T(parameters.transferCoefficient);
+    return slope / (T(1) / (T(1) + rate * resistance) + enhancement);
+  }
+  // Beyond 12 decay lengths the enhancement is below 1e-5 of the rate.
+  T thinRegimeReach() const {
+    T length = T(0);
+    if (parameters.thinRegimeRatio1 > 0.)
+      length = std::max(length, T(parameters.thinRegimeLength1));
+    if (parameters.thinRegimeRatio2 > 0.)
+      length = std::max(length, T(parameters.thinRegimeLength2));
+    return T(12) * length;
+  }
+  std::int64_t outerBucketKey(const Vec3D<T> &p, const int *shift) const {
+    std::int64_t key = 0;
+    for (unsigned d = 0; d < 3; ++d) {
+      const std::int64_t b = (d < D ? static_cast<std::int64_t>(
+                                          std::floor(p[d] / outerBucketSize_)) +
+                                          shift[d]
+                                    : 0) +
+                             (std::int64_t(1) << 20);
+      key = (key << 21) | (b & ((std::int64_t(1) << 21) - 1));
+    }
+    return key;
+  }
+  // Distance (um) from p (index units) to the oxide's outer boundary, capped
+  // at thinRegimeReach(): to the tangent plane at the nearest outer crossing
+  // (the crossings sample the surface only on grid lines, so the bare
+  // distance to the nearest one is up to (dx/2)^2 / 2X too long where the
+  // front and the surface cross different grid lines; the tangent plane is
+  // exact for a flat surface).
+  T nearestOuterDistance(const Vec3D<T> &p) const {
+    const T reach = thinRegimeReach();
+    T best = std::numeric_limits<T>::max();
+    std::size_t nearest = 0;
+    int shift[3] = {0, 0, 0};
+    const int range[3] = {1, 1, D == 3 ? 1 : 0};
+    for (shift[0] = -range[0]; shift[0] <= range[0]; ++shift[0])
+      for (shift[1] = -range[1]; shift[1] <= range[1]; ++shift[1])
+        for (shift[2] = -range[2]; shift[2] <= range[2]; ++shift[2]) {
+          const auto it = outerBuckets_.find(outerBucketKey(p, shift));
+          if (it == outerBuckets_.end())
+            continue;
+          for (const auto k : it->second) {
+            T d2 = T(0);
+            for (unsigned d = 0; d < D; ++d) {
+              const T e = p[d] - outerPoints_[k][d];
+              d2 += e * e;
+            }
+            if (d2 < best) {
+              best = d2;
+              nearest = k;
+            }
+          }
+        }
+    if (best == std::numeric_limits<T>::max())
+      return reach;
+    T distance = std::sqrt(best);
+    const auto &n = outerNormals_[nearest];
+    T projected = T(0), len = T(0);
+    for (unsigned d = 0; d < D; ++d) {
+      projected += (p[d] - outerPoints_[nearest][d]) * n[d];
+      len += n[d] * n[d];
+    }
+    if (len > T(0.5))
+      distance = std::abs(projected);
+    return std::min(distance * gridDelta, reach);
+  }
+  // Node-based thickness: its REACTION faces' (the thinnest), else from the
+  // node's own position.
+  T nodeThickness(const IndexType &index) const {
+    const std::size_t n = nodes.size();
+    const std::size_t id = lookupNode(index);
+    if (id != noNode && faceThickness_.size() == 2 * D * n) {
+      T thickness = std::numeric_limits<T>::max();
+      for (unsigned fi = 0; fi < 2 * D; ++fi)
+        if (faceBCTypes_[fi * n + id] == Boundary::REACTION &&
+            std::isfinite(faceThickness_[fi * n + id]))
+          thickness = std::min(thickness, faceThickness_[fi * n + id]);
+      if (thickness != std::numeric_limits<T>::max())
+        return thickness;
+    }
+    Vec3D<T> p{T(0), T(0), T(0)};
+    for (unsigned d = 0; d < D; ++d)
+      p[d] = static_cast<T>(index[d]);
+    return nearestOuterDistance(p);
+  }
+  // The oxide's outer boundary crossings (AMBIENT and MASK faces of oxide
+  // nodes, and the oxide/mask crossings between oxide and meshed mask
+  // nodes), bucketed by the thin-regime reach, and the local thickness at
+  // every REACTION crossing.
+  void buildThinRegimeThickness() {
+    const std::size_t n = nodes.size();
+    outerPoints_.clear();
+    outerNormals_.clear();
+    outerBuckets_.clear();
+    outerBucketSize_ = std::max(T(1), std::ceil(thinRegimeReach() / gridDelta));
+    auto maskIt = makeMaskIterator();
+    ConstSparseIterator ambientIt(ambientInterface->getDomain());
+    // unit normal of the level set at the crossing a fraction t of the way
+    // from grid point a to b (the two points' gradients interpolated)
+    auto normalAt = [&](ConstSparseIterator &it, const IndexType &a,
+                        const IndexType &b, T t) {
+      const auto ga = computeSiNormal(a, it);
+      const auto gb = computeSiNormal(b, it);
+      Vec3D<T> m{T(0), T(0), T(0)};
+      T len = T(0);
+      for (unsigned d = 0; d < D; ++d) {
+        m[d] = (T(1) - t) * ga[d] + t * gb[d];
+        len += m[d] * m[d];
+      }
+      len = std::sqrt(len);
+      if (len > std::numeric_limits<T>::epsilon())
+        for (unsigned d = 0; d < D; ++d)
+          m[d] /= len;
+      return m;
+    };
+    const bool meshMask =
+        maskInterface != nullptr && parameters.maskPermeabilityRatio > 0.;
+    for (std::size_t id = 0; id < n; ++id) {
+      if (nodes[id].inMask)
+        continue;
+      for (unsigned dir = 0; dir < D; ++dir)
+        for (int off : {-1, 1}) {
+          const unsigned fi = dir * 2u + (off == 1 ? 1u : 0u);
+          const auto bc = faceBCTypes_[fi * n + id];
+          IndexType nb = nodes[id].index;
+          nb[dir] += off;
+          T distance = T(-1);
+          bool onMask = bc == Boundary::MASK;
+          if (bc == Boundary::AMBIENT || bc == Boundary::MASK)
+            distance = faceBCDists_[fi * n + id];
+          else if (meshMask) {
+            const std::size_t j = inBounds(nb) ? lookupNode(nb) : noNode;
+            if (j != noNode && nodes[j].inMask) {
+              const T a = valueAtMask(maskIt, nodes[id].index);
+              const T b = valueAtMask(maskIt, nb);
+              distance =
+                  crosses(a, b) ? crossingDistance(a, b) : T(0.5) * gridDelta;
+              onMask = true;
+            }
+          }
+          if (distance < T(0))
+            continue;
+          Vec3D<T> p{T(0), T(0), T(0)};
+          for (unsigned d = 0; d < D; ++d)
+            p[d] = static_cast<T>(nodes[id].index[d]);
+          p[dir] += static_cast<T>(off) * distance / gridDelta;
+          outerPoints_.push_back(p);
+          // a MASK crossing reached through the ambient level set (the oxide
+          // top drifted under the nitride, see classifyBoundary) still lies
+          // on the oxide top: the ambient gives its normal unless the mask
+          // level set crosses there
+          const bool maskCrosses = onMask && maskInterface != nullptr &&
+                                   crosses(valueAtMask(maskIt, nodes[id].index),
+                                           valueAtMask(maskIt, nb));
+          outerNormals_.push_back(
+              inBounds(nb)
+                  ? normalAt(maskCrosses ? maskIt : ambientIt, nodes[id].index,
+                             nb, std::clamp(distance / gridDelta, T(0), T(1)))
+                  : Vec3D<T>{T(0), T(0), T(0)});
+        }
+    }
+    const int none[3] = {0, 0, 0};
+    for (std::size_t k = 0; k < outerPoints_.size(); ++k)
+      outerBuckets_[outerBucketKey(outerPoints_[k], none)].push_back(
+          static_cast<std::uint32_t>(k));
+    faceThickness_.assign(2 * D * n, std::numeric_limits<T>::quiet_NaN());
+#pragma omp parallel for schedule(static)
+    for (std::size_t id = 0; id < n; ++id)
+      for (unsigned fi = 0; fi < 2 * D; ++fi)
+        if (faceBCTypes_[fi * n + id] == Boundary::REACTION)
+          faceThickness_[fi * n + id] =
+              nearestOuterDistance(crossingPoint(id, fi));
   }
 
   // Median of n.sigma.n over the node and its oxide face neighbours, all
@@ -2020,8 +2428,9 @@ private:
     if (!std::isfinite(pressure))
       pressure = parameters.referencePressure;
 
-    const T exponent =
-        stressExponent(pressure, parameters.diffusionActivationVolume);
+    T exponent = stressExponent(pressure, parameters.diffusionActivationVolume);
+    if (parameters.diffusionCompressionOnly) // tension leaves D at D0
+      exponent = std::min(exponent, T(0));
     return parameters.diffusionCoefficient * stressFactor(exponent);
   }
 
@@ -2150,6 +2559,30 @@ private:
     if (maskInterface == nullptr)
       return false;
     return maskSign * valueAt(maskIt, index) >= 0.;
+  }
+
+  // An oxide node on one side and the mask on the opposite side along some
+  // axis (see buildNodes): a mask node if the mask is meshed, else a point
+  // inside the mask level set.
+  bool betweenOxideAndMask(const IndexType &index, ConstSparseIterator &maskIt,
+                           bool meshMask) const {
+    for (unsigned d = 0; d < D; ++d) {
+      IndexType lower = index, upper = index;
+      --lower[d];
+      ++upper[d];
+      const std::size_t a = lookupNode(lower);
+      const std::size_t b = lookupNode(upper);
+      if (meshMask) {
+        if (a != noNode && b != noNode && nodes[a].inMask != nodes[b].inMask)
+          return true;
+      } else if ((a != noNode && b == noNode && inBounds(upper) &&
+                  isInsideMask(maskIt, upper)) ||
+                 (b != noNode && a == noNode && inBounds(lower) &&
+                  isInsideMask(maskIt, lower))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   T valueAtMask(ConstSparseIterator &maskIt, const IndexType &index) const {

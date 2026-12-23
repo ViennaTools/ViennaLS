@@ -24,7 +24,7 @@ jobs:
           - os: ubuntu-latest
             container: ghcr.io/viennatools/vienna-builder:cuda-suite-python-nocuda
           - os: windows-latest
-          - os: macos-15-intel
+          - os: macos-26-intel
           - os: macos-latest
 
     runs-on: ${{ matrix.os }}
@@ -59,8 +59,10 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "${{ env.VCPKG_DEFAULT_BINARY_CACHE }}"
 
+      # Homebrew has no bottles for Intel macOS since September 2026. There,
+      # CMake builds the bundled VTK.
       - name: 📋 Install MacOS Dependencies
-        if: ${{ startsWith(matrix.os, 'macos-') }}
+        if: ${{ startsWith(matrix.os, 'macos-') && !endsWith(matrix.os, '-intel') }}
         run: brew install vtk
 
       - name: 🦥 Cache vcpkg installed

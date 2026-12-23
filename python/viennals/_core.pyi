@@ -432,6 +432,12 @@ class OxidationDeformationParameters:
     def ambientPressure(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
+    def frontZoneWidth(self) -> float:
+        ...
+    @frontZoneWidth.setter
+    def frontZoneWidth(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
     def material(self) -> int:
         ...
     @material.setter
@@ -495,6 +501,12 @@ class OxidationMaskParameters:
     def __init__(self) -> None:
         ...
     @property
+    def intrinsicStress(self) -> float:
+        ...
+    @intrinsicStress.setter
+    def intrinsicStress(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
     def poissonRatio(self) -> float:
         ...
     @poissonRatio.setter
@@ -532,6 +544,42 @@ class OxidationParameters:
         ...
     @diffusionActivationVolume.setter
     def diffusionActivationVolume(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def diffusionCompressionOnly(self) -> bool:
+        ...
+    @diffusionCompressionOnly.setter
+    def diffusionCompressionOnly(self, arg0: bool) -> None:
+        ...
+    @property
+    def thinRegimeLength1(self) -> float:
+        ...
+    @thinRegimeLength1.setter
+    def thinRegimeLength1(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def thinRegimeLength2(self) -> float:
+        ...
+    @thinRegimeLength2.setter
+    def thinRegimeLength2(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def thinRegimeRatio1(self) -> float:
+        ...
+    @thinRegimeRatio1.setter
+    def thinRegimeRatio1(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def thinRegimeRatio2(self) -> float:
+        ...
+    @thinRegimeRatio2.setter
+    def thinRegimeRatio2(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @property
+    def thinRegimeStepFraction(self) -> float:
+        ...
+    @thinRegimeStepFraction.setter
+    def thinRegimeStepFraction(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
     @property
     def diffusionCoefficient(self) -> float:
@@ -648,8 +696,87 @@ class OxidationParameters:
     def velocitySign(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
         ...
 class OxidationPresets:
+    class DealGroveRates:
+        def __init__(self) -> None:
+            ...
+        @property
+        def B(self) -> float:
+            ...
+        @B.setter
+        def B(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
+            ...
+        @property
+        def BoA(self) -> float:
+            ...
+        @BoA.setter
+        def BoA(self, arg0: typing.SupportsFloat | typing.SupportsIndex) -> None:
+            ...
+    class Orientation:
+        """
+        Members:
+        
+          Si100
+        
+          Si110
+        
+          Si111
+        
+          PolySi
+        """
+        PolySi: typing.ClassVar[OxidationPresets.Orientation]  # value = <Orientation.PolySi: 3>
+        Si100: typing.ClassVar[OxidationPresets.Orientation]  # value = <Orientation.Si100: 0>
+        Si110: typing.ClassVar[OxidationPresets.Orientation]  # value = <Orientation.Si110: 1>
+        Si111: typing.ClassVar[OxidationPresets.Orientation]  # value = <Orientation.Si111: 2>
+        __members__: typing.ClassVar[dict[str, OxidationPresets.Orientation]]  # value = {'Si100': <Orientation.Si100: 0>, 'Si110': <Orientation.Si110: 1>, 'Si111': <Orientation.Si111: 2>, 'PolySi': <Orientation.PolySi: 3>}
+        def __eq__(self, other: typing.Any) -> bool:
+            ...
+        def __getstate__(self) -> int:
+            ...
+        def __hash__(self) -> int:
+            ...
+        def __index__(self) -> int:
+            ...
+        def __init__(self, value: typing.SupportsInt | typing.SupportsIndex) -> None:
+            ...
+        def __int__(self) -> int:
+            ...
+        def __ne__(self, other: typing.Any) -> bool:
+            ...
+        def __repr__(self) -> str:
+            ...
+        def __setstate__(self, state: typing.SupportsInt | typing.SupportsIndex) -> None:
+            ...
+        def __str__(self) -> str:
+            ...
+        @property
+        def name(self) -> str:
+            ...
+        @property
+        def value(self) -> int:
+            ...
+    @staticmethod
+    def dealGroveParameters(rates: OxidationPresets.DealGroveRates, temperatureCelsius: typing.SupportsFloat | typing.SupportsIndex) -> OxidationParameters:
+        ...
+    @staticmethod
+    def dealGroveRates(temperatureCelsius: typing.SupportsFloat | typing.SupportsIndex, wet: bool, orientation: OxidationPresets.Orientation, pressure: typing.SupportsFloat | typing.SupportsIndex = 1.0) -> OxidationPresets.DealGroveRates:
+        ...
+    @staticmethod
+    def kaoStressLaws(params: OxidationParameters, wet: bool) -> None:
+        ...
+    @staticmethod
+    def massoudThinRegime(params: OxidationParameters, temperatureCelsius: typing.SupportsFloat | typing.SupportsIndex, orientation: OxidationPresets.Orientation, linearRate: typing.SupportsFloat | typing.SupportsIndex) -> None:
+        ...
+    @staticmethod
+    def orientationRatio(orientation: OxidationPresets.Orientation) -> float:
+        ...
+    @staticmethod
+    def oxideMechanics(temperatureCelsius: typing.SupportsFloat | typing.SupportsIndex, wet: bool, timeStep: typing.SupportsFloat | typing.SupportsIndex) -> ...:
+        ...
     @staticmethod
     def oxideMechanics1000C(arg0: typing.SupportsFloat | typing.SupportsIndex) -> ...:
+        ...
+    @staticmethod
+    def oxideViscosity(temperatureCelsius: typing.SupportsFloat | typing.SupportsIndex, wet: bool) -> float:
         ...
     @staticmethod
     def siliconNitrideMask(temperatureCelsius: typing.SupportsFloat | typing.SupportsIndex) -> ...:
@@ -908,6 +1035,6 @@ def setNumThreads(arg0: typing.SupportsInt | typing.SupportsIndex) -> None:
 Auto: GpuMode  # value = <GpuMode.Auto: 2>
 Cpu: GpuMode  # value = <GpuMode.Cpu: 0>
 Gpu: GpuMode  # value = <GpuMode.Gpu: 1>
-__version__: str = '5.10.0'
-version: str = '5.10.0'
+__version__: str = '5.11.0'
+version: str = '5.11.0'
 IntegrationSchemeEnum = SpatialSchemeEnum

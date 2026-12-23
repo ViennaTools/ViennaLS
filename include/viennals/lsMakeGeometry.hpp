@@ -186,6 +186,14 @@ private:
     for (unsigned i = 0; i < D; ++i) {
       index[i] = (origin[i] - radius) / gridDelta - 1;
       endIndex[i] = (origin[i] + radius) / gridDelta + 1;
+      // A domain stores no grid points beyond a reflective boundary (nor
+      // beyond a periodic one whose condition is ignored), so the search
+      // stays inside it there.  Points beyond a periodic boundary are mapped
+      // back into the domain below.
+      if (ignoreBoundaryConditions[i] || !grid.isBoundaryPeriodic(i)) {
+        index[i] = std::max(index[i], grid.getMinGridPoint(i));
+        endIndex[i] = std::min(endIndex[i], grid.getMaxGridPoint(i) + 1);
+      }
     }
 
     constexpr double initialWidth = 2.;
@@ -234,6 +242,18 @@ private:
         }
       }
     }
+    // The search box ends one point beyond the last grid point: drop what
+    // lies outside the domain (inserting it corrupts the level set).
+    pointData.erase(
+        std::remove_if(pointData.begin(), pointData.end(),
+                       [&grid](const auto &point) {
+                         for (unsigned j = 0; j < D; ++j)
+                           if (point.first[j] < grid.getMinGridPoint(j) ||
+                               point.first[j] > grid.getMaxGridPoint(j))
+                             return true;
+                         return false;
+                       }),
+        pointData.end());
 
     levelSet->insertPoints(pointData);
     levelSet->getDomain().segment();

@@ -6,9 +6,13 @@
 // builtin one: the same solver, preconditioner, parameters and stopping test
 // on the same CSR system. AMGCL builds the AMG hierarchy on the host (OpenMP)
 // and moves it to the device, where the Krylov iterations and V-cycles run.
-// Its ILU0 smoother applies the factors with a few Jacobi sweeps on the
-// device, where the CPU solves the triangular systems exactly: the iteration
-// counts can differ slightly, the converged solution meets the same test.
+// The ILU0 smoother is AMGCL's cuSPARSE specialization for the CUDA backend
+// (amgcl/relaxation/cusparse_ilu0.hpp): each level is factored on the device
+// and its triangular systems are solved exactly, as on the CPU. AMGCL's
+// generic ILU0 applies the factors on the device by two damped Jacobi sweeps,
+// a weaker smoother, with which 3-D mechanics solves of an oxide with the
+// conversion zone stopped unconverged at 3000 iterations where the CPU
+// solves converged (3-D LOCOS corner).
 //
 // This library is the only binary that links against the CUDA runtime.
 // ViennaLS opens it lazily with dlopen() (see lsOxidationGpuInterface.hpp)
@@ -28,6 +32,9 @@
 #include <amgcl/preconditioner/schur_pressure_correction.hpp>
 #include <amgcl/relaxation/as_preconditioner.hpp>
 #include <amgcl/relaxation/ilu0.hpp>
+// specializes relaxation::ilu0 for backend::cuda: cuSPARSE factorization and
+// exact triangular solves, for the diffusion and the 3-D mechanics hierarchies
+#include <amgcl/relaxation/cusparse_ilu0.hpp>
 #include <amgcl/relaxation/spai0.hpp>
 #include <amgcl/solver/bicgstab.hpp>
 #include <amgcl/solver/fgmres.hpp>
