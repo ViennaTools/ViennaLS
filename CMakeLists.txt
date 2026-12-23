@@ -307,10 +307,19 @@ if(VIENNALS_USE_VTK AND VIENNALS_VTK_PYTHON_LIBS)
 elseif(VIENNALS_USE_VTK)
   enable_language(C)
 
+  # Python builds return before the install rules below and keep the VTK SDK
+  # out of the wheels. Other builds install the bundled VTK, since the exported
+  # ViennaLS target links it.
+  if(VIENNALS_BUILD_PYTHON)
+    set(_VIENNALS_VTK_INSTALL_SDK OFF)
+  else()
+    set(_VIENNALS_VTK_INSTALL_SDK ON)
+  endif()
+
   # Common VTK build options
   set(VTK_OPTIONS
       "BUILD_SHARED_LIBS OFF"
-      "VTK_INSTALL_SDK OFF"
+      "VTK_INSTALL_SDK ${_VIENNALS_VTK_INSTALL_SDK}"
       "VTK_BUILD_TESTING OFF"
       "BUILD_TESTING OFF"
       "VTK_BUILD_ALL_MODULES OFF"
@@ -439,7 +448,16 @@ elseif(VIENNALS_USE_VTK)
       if(VIENNALS_BUILD_PYTHON)
         add_subdirectory("${VTK_SOURCE_DIR}" "${VTK_BINARY_DIR}" EXCLUDE_FROM_ALL)
       else()
+        # Without a package name, VTK names its installed targets files after
+        # the top-level project, and the installed VTK config then misses
+        # VTK-targets.cmake. VTK takes the package name only together with its
+        # CMake destination, which is set to the default of VTK 9.3.
+        include(GNUInstallDirs)
+        set(vtk_cmake_destination "${CMAKE_INSTALL_LIBDIR}/cmake/vtk-9.3")
+        set(vtk_target_package PACKAGE VTK)
         add_subdirectory("${VTK_SOURCE_DIR}" "${VTK_BINARY_DIR}")
+        unset(vtk_cmake_destination)
+        unset(vtk_target_package)
       endif()
     endif()
   endif()

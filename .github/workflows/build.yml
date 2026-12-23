@@ -19,7 +19,7 @@ jobs:
 
         os:
           - macos-15-intel
-          - macos-latest
+          - macos-15
           - windows-latest
 
         include:
