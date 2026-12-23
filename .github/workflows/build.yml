@@ -49,8 +49,15 @@ jobs:
           os: ${{ matrix.os }}
 
       - name: 📋 Install MacOS Dependencies
-        if: ${{ startsWith(matrix.os, 'macos-') }}
+        if: ${{ startsWith(matrix.os, 'macos-') && !endsWith(matrix.os, '-intel') }}
         run: brew install vtk
+
+      # Homebrew has no bottles for Intel macOS since September 2026 and would
+      # compile VTK with Qt from source. There, CMake builds the bundled VTK
+      # instead, on all cores.
+      - name: ⚙️ Parallel Build (MacOS Intel)
+        if: ${{ endsWith(matrix.os, '-intel') }}
+        run: echo "CMAKE_BUILD_PARALLEL_LEVEL=$(sysctl -n hw.ncpu)" >> "$GITHUB_ENV"
 
       - name: 🖥️ Setup vcpkg (Windows)
         shell: pwsh

@@ -59,8 +59,10 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "${{ env.VCPKG_DEFAULT_BINARY_CACHE }}"
 
+      # Homebrew has no bottles for Intel macOS since September 2026. There,
+      # CMake builds the bundled VTK.
       - name: 📋 Install MacOS Dependencies
-        if: ${{ startsWith(matrix.os, 'macos-') }}
+        if: ${{ startsWith(matrix.os, 'macos-') && !endsWith(matrix.os, '-intel') }}
         run: brew install vtk
 
       - name: 🦥 Cache vcpkg installed
