@@ -18,8 +18,8 @@ jobs:
           - Debug
 
         os:
-          - macos-15-intel
-          - macos-15
+          - macos-26-intel
+          - macos-latest
           - windows-latest
 
         include:
