@@ -14,8 +14,17 @@ on:
         type: boolean
         description: Publish on PyPi
 
+# A new commit to a pull request cancels the running workflow of its previous
+# commit. Runs of other events never cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  # The binding tests ran on the pull request and on master, so a release
+  # skips them.
   test-bindings:
+    if: ${{ github.event_name != 'release' }}
     strategy:
       fail-fast: false
 
@@ -151,6 +160,10 @@ jobs:
     env:
       VCPKG_COMMIT: 72d876b20f06129a1b1e0db80c7075fe3e419d7c
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-bincache
+      # Pull requests and pushes build the wheels of CPython 3.13 only, which
+      # runs every packaging step and check. A release or a manual run builds
+      # the wheels of all Python versions.
+      CIBW_BUILD: ${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch') && '*' || 'cp313-*' }}
 
     steps:
       - name: 📥 Checkout
